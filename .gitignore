@@ -1,0 +1,21 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Experiment outputs, checkpoints, and local W&B cache
+experiments/
+runs/
+results_*/
+wandb/
+*.pt
+*.log
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

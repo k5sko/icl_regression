@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "icl-opt"
+version = "0.1.0"
+description = "How Does the Optimizer Shape Generalization in In-Context Regression? (CS 182)"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "torch>=2.3.0",
+    "numpy>=1.26.0",
+    "scipy>=1.12.0",
+    "matplotlib>=3.8.0",
+    "wandb>=0.17.0",
+    "tqdm>=4.66.0",
+    "pyyaml>=6.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+icl-train = "icl_opt.train:main"
+icl-pipeline = "icl_opt.pipeline:main"
+icl-eval-ood = "icl_opt.eval_ood:main"
+icl-diagnostics = "icl_opt.diagnostics:main"
+icl-plot = "icl_opt.plotting:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/icl_opt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

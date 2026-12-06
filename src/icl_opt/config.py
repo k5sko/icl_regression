@@ -1,0 +1,154 @@
+"""Configuration dataclasses for experiments and the end-to-end pipeline."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Literal
+
+OptimizerName = Literal["sgd", "adam", "muon"]
+ScheduleName = Literal["constant_warmup", "one_cycle_triangle"]
+
+
+@dataclass
+class TaskConfig:
+    """Raventós et al. (2023) in-context linear regression testbed."""
+
+    dim: int = 8  # D
+    n_examples: int = 16  # K
+    noise_var: float = 0.25  # sigma^2
+    # num_tasks = None or <= 0 means M = infinity (fresh task per sequence)
+    num_tasks: int | None = None
+
+    @property
+    def noise_std(self) -> float:
+        return self.noise_var**0.5
+
+    @property
+    def is_infinite(self) -> bool:
+        return self.num_tasks is None or self.num_tasks <= 0
+
+    @property
+    def task_label(self) -> str:
+        return "inf" if self.is_infinite else str(self.num_tasks)
+
+
+@dataclass
+class ModelConfig:
+    """4-layer GPT-2 of width 64 with 2 heads (Raventós et al. small PT)."""
+
+    input_dim: int = 9  # D + 1 (last coordinate holds y_k on target tokens)
+    n_layers: int = 4
+    d_model: int = 64
+    n_heads: int = 2
+    mlp_ratio: int = 4
+    max_seq_len: int = 32  # 2 * K
+    dropout: float = 0.0
+    bias: bool = True
+
+
+@dataclass
+class OptimizerConfig:
+    """Optimizer and LR schedule configuration (weight decay = 0 throughout)."""
+
+    name: OptimizerName = "adam"
+    lr: float = 1e-3
+    # Auxiliary Adam LR used by Muon for non-2D/non-hidden parameters.
+    # If None, defaults to aux_lr_default (tuned in pilot).
+    aux_lr: float | None = None
+    momentum: float = 0.9  # SGD momentum (0.9) or Muon momentum (0.95)
+    nesterov: bool = True
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.999
+    adam_eps: float = 1e-8
+    muon_ns_steps: int = 5
+    muon_aspect_scale: bool = True
+    weight_decay: float = 0.0
+    grad_clip: float = 1.0
+    schedule: ScheduleName = "constant_warmup"
+    warmup_frac: float = 0.05  # 0.05 for constant_warmup; 0.50 used for one_cycle_triangle
+
+
+@dataclass
+class TrainConfig:
+    """Single training run configuration."""
+
+    run_id: str = "debug"
+    output_dir: str = "runs"
+    seed: int = 0
+    task: TaskConfig = field(default_factory=TaskConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    optim: OptimizerConfig = field(default_factory=OptimizerConfig)
+    batch_size: int = 256
+    total_steps: int = 500_000
+    eval_every: int = 10_000
+    eval_batches: int = 8  # 8 * 256 = 2048 eval prompts per eval split
+    eval_batch_size: int = 256
+    save_checkpoints: bool = True
+    save_best_checkpoint: bool = True
+    # Optional explicit steps at which to save checkpoints (e.g. for M=inf E2 probes)
+    checkpoint_steps: list[int] = field(default_factory=list)
+    log_wandb_artifacts: bool = True
+    use_compile: bool = True
+    device: str = "auto"
+    wandb_project: str | None = None
+    wandb_entity: str | None = None
+    wandb_group: str | None = None
+    wandb_tags: list[str] = field(default_factory=list)
+    resume: bool = True
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def default_m_half_grid() -> list[int]:
+    """M in {2^2, 2^3, ..., 2^8}."""
+    return [2**p for p in range(2, 9)]
+
+
+def default_m_star_grid() -> list[int]:
+    """M in {2^9, 2^10, 2^10.5, 2^11, 2^11.5, 2^12, 2^12.5, 2^13, 2^15}."""
+    exponents = [9.0, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 15.0]
+    return [int(round(2.0**p)) for p in exponents]
+
+
+def default_full_m_grid() -> list[int]:
+    """Contiguous M grid from 2^2 to 2^15."""
+    return default_m_half_grid() + default_m_star_grid()
+
+
+@dataclass
+class PipelineConfig:
+    """Configuration for the full automated end-to-end experiment pipeline."""
+
+    exp_dir: str = "experiments/main"
+    schedule: ScheduleName = "constant_warmup"
+    total_steps: int = 500_000
+    pilot_steps: int = 100_000
+    eval_every: int = 10_000
+    eval_batches: int = 8
+    ood_n_eval: int = 2048
+    diag_n_eval: int = 1024
+    seeds: list[int] = field(default_factory=lambda: [0, 1, 2])
+    optimizers: list[OptimizerName] = field(default_factory=lambda: ["sgd", "adam", "muon"])
+    # LR grids tuned at M=inf, BS=256 in Stage 1
+    sgd_lr_grid: list[float] = field(default_factory=lambda: [3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0])
+    adam_lr_grid: list[float] = field(default_factory=lambda: [1e-4, 3e-4, 1e-3, 3e-3, 1e-2])
+    muon_lr_grid: list[float] = field(default_factory=lambda: [1e-3, 3e-3, 1e-2, 3e-2, 1e-1])
+    muon_aux_lr_grid: list[float] = field(default_factory=lambda: [3e-4, 1e-3, 3e-3])
+    # Drop SGD only if its final M=inf Delta_ridge exceeds this threshold
+    sgd_ridge_gap_threshold: float = 0.05
+    # If True, run all 3 seeds on all 26 cells; if False (default), run 3 seeds
+    # on auto-focused transition windows + anchors + M=inf to save ~45% compute.
+    full_3seed: bool = False
+    # Number of neighboring M grid points on each side of detected M* and M_{1/2} for 3-seed focus
+    focus_radius: int = 2
+    # Run 1-seed step-doubling sanity check (BS=256, 2x steps) near M* for each optimizer
+    run_step_doubling_check: bool = True
+    # Optional periodic checkpoint interval for finite-M runs (0 = save best_ridge + final only)
+    finite_ckpt_every: int = 0
+    log_wandb_artifacts: bool = True
+    workers_per_gpu: int = 4
+    use_compile: bool = True
+    wandb_project: str | None = "icl_regression"
+    wandb_entity: str | None = "cs182-proj"
+    s3_uri: str | None = None

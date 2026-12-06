@@ -1,0 +1,279 @@
+"""Unit and end-to-end smoke tests for icl_opt."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import torch
+
+from icl_opt.config import ModelConfig, OptimizerConfig, PipelineConfig, TaskConfig, TrainConfig
+from icl_opt.data import generate_task_pool, sample_batch, sample_ood_batch
+from icl_opt.diagnostics import compute_activation_diagnostics, compute_weight_diagnostics
+from icl_opt.estimators import dmmse_predictions, ridge_predictions
+from icl_opt.metrics import compute_d_rel, estimate_m_half, estimate_m_star, normalized_mse
+from icl_opt.model import InContextRegressionGPT2
+from icl_opt.optimizers import build_optimizer, lr_multiplier, zeropower_via_newtonschulz5
+from icl_opt.pipeline import run_pipeline
+
+
+def test_task_pool_nesting_and_determinism() -> None:
+    w_small = generate_task_pool(16, dim=8, seed=3)
+    w_large = generate_task_pool(64, dim=8, seed=3)
+    assert torch.allclose(w_small, w_large[:16])
+    w_other = generate_task_pool(16, dim=8, seed=4)
+    assert not torch.allclose(w_small, w_other)
+
+
+def test_closed_form_ridge_and_dmmse_bayes_optimality() -> None:
+    """Verify dMMSE beats Ridge on seen small-M tasks, and Ridge beats dMMSE on new tasks."""
+    cfg = TaskConfig(dim=8, n_examples=16, noise_var=0.25, num_tasks=8)
+    pool = generate_task_pool(8, dim=8, seed=0)
+    gen = torch.Generator().manual_seed(123)
+
+    # On seen tasks (M=8), dMMSE is Bayes-optimal => strictly lower MSE than Ridge
+    _, x_seen, y_seen, _ = sample_batch(512, cfg, device=torch.device("cpu"), task_pool=pool, generator=gen)
+    r_seen = ridge_predictions(x_seen, y_seen, cfg.noise_var)
+    d_seen = dmmse_predictions(x_seen, y_seen, pool, cfg.noise_var)
+    assert normalized_mse(d_seen, y_seen, cfg.dim) < normalized_mse(r_seen, y_seen, cfg.dim)
+
+    # k=1 Ridge prediction must be identically 0; dMMSE k=1 must be mean(pool)^T x_1
+    assert torch.allclose(r_seen[:, 0], torch.zeros_like(r_seen[:, 0]))
+    expected_k1_dmmse = x_seen[:, 0, :] @ pool.mean(dim=0)
+    assert torch.allclose(d_seen[:, 0], expected_k1_dmmse, atol=1e-5)
+
+    # On new tasks (w ~ N(0, I_D)), Ridge is Bayes-optimal => strictly lower MSE than dMMSE
+    _, x_new, y_new, _ = sample_batch(512, cfg, device=torch.device("cpu"), task_pool=None, generator=gen)
+    r_new = ridge_predictions(x_new, y_new, cfg.noise_var)
+    d_new = dmmse_predictions(x_new, y_new, pool, cfg.noise_var)
+    assert normalized_mse(r_new, y_new, cfg.dim) < normalized_mse(d_new, y_new, cfg.dim)
+
+
+def test_newton_schulz_semi_orthogonality_and_muon_groups() -> None:
+    torch.manual_seed(0)
+    g_tall = torch.randn(256, 64)
+    u_tall = zeropower_via_newtonschulz5(g_tall, steps=5)
+    # Exact polar factor U V^T
+    u_exact, _, vt_exact = torch.linalg.svd(g_tall, full_matrices=False)
+    polar_exact = u_exact @ vt_exact
+    cos_sim = torch.nn.functional.cosine_similarity(u_tall.flatten(), polar_exact.flatten(), dim=0).item()
+    assert cos_sim > 0.98
+    svals = torch.linalg.svdvals(u_tall)
+    assert svals.min().item() > 0.65 and svals.max().item() < 1.35
+
+    model = InContextRegressionGPT2(ModelConfig())
+    opt = build_optimizer(model, OptimizerConfig(name="muon", lr=1e-2, aux_lr=5e-4, weight_decay=0.0))
+    assert len(opt.param_groups) == 2
+    assert opt.param_groups[0]["use_muon"] is True
+    assert opt.param_groups[1]["use_muon"] is False
+    assert opt.param_groups[0]["lr"] == 1e-2
+    assert opt.param_groups[1]["lr"] == 5e-4
+    # 4 layers * (q, k, v, o, fc1, fc2) = 24 hidden 2D matrices
+    assert len(opt.param_groups[0]["params"]) == 24
+    # Ensure every trainable parameter is covered exactly once
+    total_opt_params = sum(p.numel() for g in opt.param_groups for p in g["params"])
+    assert total_opt_params == sum(p.numel() for p in model.parameters())
+
+
+def test_lr_schedules() -> None:
+    cfg_cw = OptimizerConfig(schedule="constant_warmup", warmup_frac=0.1)
+    assert math.isclose(lr_multiplier(0, 100, cfg_cw), 0.1)
+    assert math.isclose(lr_multiplier(9, 100, cfg_cw), 1.0)
+    assert math.isclose(lr_multiplier(99, 100, cfg_cw), 1.0)
+
+    cfg_tri = OptimizerConfig(schedule="one_cycle_triangle")
+    assert math.isclose(lr_multiplier(49, 100, cfg_tri), 1.0)
+    assert math.isclose(lr_multiplier(99, 100, cfg_tri), 0.0)
+
+
+def test_d_rel_projection_and_threshold_interpolation() -> None:
+    # Exact convex combination h = 0.7 * dMMSE + 0.3 * Ridge => d_rel = 0.7
+    alpha = 0.7
+    delta_rd = 0.25
+    d_ridge = (alpha**2) * delta_rd
+    d_dmmse = ((1.0 - alpha) ** 2) * delta_rd
+    d_rel_mse, d_rel_rmse = compute_d_rel(d_ridge, d_dmmse, delta_rd)
+    assert math.isclose(d_rel_mse, alpha, rel_tol=1e-6)
+    assert math.isclose(d_rel_rmse, alpha, rel_tol=1e-6)
+
+    # Orthogonal error h_perp cancels in MSE-based d_rel
+    perp_sq = 0.5
+    d_rel_mse_perp, _ = compute_d_rel(d_ridge + perp_sq, d_dmmse + perp_sq, delta_rd)
+    assert math.isclose(d_rel_mse_perp, alpha, rel_tol=1e-6)
+
+    # Threshold interpolation checks
+    ms = [2**8, 2**10, 2**12, 2**14]
+    m_star = estimate_m_star(ms, [0.10, 0.08, 0.06, 0.04], [0.12, 0.09, 0.05, 0.03])
+    assert m_star["log2_m_star"] is not None
+    assert math.isclose(m_star["log2_m_star"], 11.0, rel_tol=1e-6)
+
+    m_half = estimate_m_half(ms, [0.9, 0.7, 0.3, 0.1])
+    assert m_half["log2_m_half"] is not None
+    assert math.isclose(m_half["log2_m_half"], 11.0, rel_tol=1e-6)
+
+
+def test_ood_skewed_covariance_norm_preservation() -> None:
+    gen = torch.Generator().manual_seed(7)
+    _, x_skew, _, _ = sample_ood_batch(
+        batch_size=4096, dim=8, n_examples=4, shift_type="skewed_cov", shift_param=2.0, noise_var=0.25, generator=gen
+    )
+    mean_sq_norm = x_skew.square().sum(dim=-1).mean().item()
+    # Garg et al. Sec 3.2: normalized so E[||x||^2] = D = 8
+    assert abs(mean_sq_norm - 8.0) < 0.2
+
+
+def test_model_diagnostics_forward_consistency() -> None:
+    torch.manual_seed(42)
+    model = InContextRegressionGPT2(ModelConfig())
+    model.eval()
+    tokens, _, _, _ = sample_batch(16, TaskConfig(), device=torch.device("cpu"))
+    preds_fast = model(tokens)
+    diag = model.forward_with_diagnostics(tokens)
+    assert torch.allclose(preds_fast, diag.preds, atol=1e-5)
+    assert len(diag.layer_hidden_states) == 4
+    assert len(diag.per_head_outputs) == 4
+    assert diag.per_head_outputs[0].shape == (16, 16, 2, 64)
+
+    w_diag = compute_weight_diagnostics(model)
+    a_diag = compute_activation_diagnostics(model, tokens)
+    assert w_diag["mean_spectral_norm"] > 0.0
+    assert w_diag["readout_output_cap"] > 0.0
+    assert 0.5 <= a_diag["mean_head_asymmetry"] <= 1.0
+
+
+def test_end_to_end_mini_pipeline(tmp_path: Path) -> None:
+    """Smoke-test all stages (1, 2, 3, 4, 5, 6) with tiny step counts on CPU."""
+    import icl_opt.pipeline as pl
+
+    # Temporarily shrink M grids for a fast ~10-second full pipeline test
+    orig_full = pl.default_full_m_grid
+    orig_star = pl.default_m_star_grid
+    pl.default_full_m_grid = lambda: [4, 16, 64]
+    pl.default_m_star_grid = lambda: [16, 64]
+    try:
+        pcfg = PipelineConfig(
+            exp_dir=str(tmp_path / "mini_exp"),
+            schedule="constant_warmup",
+            total_steps=4,
+            pilot_steps=4,
+            eval_every=2,
+            eval_batches=1,
+            ood_n_eval=64,
+            diag_n_eval=64,
+            seeds=[0, 1],
+            optimizers=["adam", "muon"],
+            adam_lr_grid=[1e-3],
+            muon_lr_grid=[1e-2],
+            muon_aux_lr_grid=[1e-3],
+            full_3seed=True,
+            run_step_doubling_check=True,
+            workers_per_gpu=2,
+            use_compile=False,
+            wandb_project=None,
+        )
+        run_pipeline(pcfg, stages=[1, 2, 3, 4, 5, 6])
+    finally:
+        pl.default_full_m_grid = orig_full
+        pl.default_m_star_grid = orig_star
+
+    exp_dir = tmp_path / "mini_exp"
+    assert (exp_dir / "tuned_lrs.json").exists()
+    assert (exp_dir / "ood_results.json").exists()
+    assert (exp_dir / "diagnostics_results.json").exists()
+    assert (exp_dir / "thresholds.json").exists()
+    assert (exp_dir / "report.md").exists()
+    for fig in [
+        "fig1_q1_thresholds.png",
+        "fig2_q1_speed_controls.png",
+        "fig3_q2_ood.png",
+        "fig4_mechanistic.png",
+    ]:
+        assert (exp_dir / "plots" / fig).exists()
+
+    ood = json.loads((exp_dir / "ood_results.json").read_text(encoding="utf-8"))
+    assert len(ood) >= 4
+
+    # Verify finite-M runs save both final checkpoint and best_ridge.pt
+    finite_ckpt_dir = exp_dir / "runs" / "e1_adam_M_16_bs256_s0" / "checkpoints"
+    assert (finite_ckpt_dir / "best_ridge.pt").exists()
+    assert (finite_ckpt_dir / "step_0000004.pt").exists()
+
+    # Verify checkpoints reload cleanly into InContextRegressionGPT2
+    ckpt = torch.load(finite_ckpt_dir / "best_ridge.pt", map_location="cpu", weights_only=False)
+    reloaded = InContextRegressionGPT2(ModelConfig(**ckpt["config"]["model"]))
+    reloaded.load_state_dict(ckpt["model_state_dict"])
+    assert "step" in ckpt and "eval_metrics" in ckpt
+
+
+def test_wandb_model_artifact_upload_path(tmp_path: Path, monkeypatch) -> None:
+    """Verify train.py packages checkpoints + config.json into a W&B model artifact."""
+    import sys
+    import types
+
+    from icl_opt.train import run_training
+
+    logged_artifacts: list[dict] = []
+
+    class FakeArtifact:
+        def __init__(self, name: str, type: str, metadata: dict | None = None) -> None:
+            self.name = name
+            self.type = type
+            self.metadata = metadata or {}
+            self.dirs: list[str] = []
+            self.files: list[str] = []
+
+        def add_dir(self, path: str, name: str | None = None) -> None:
+            self.dirs.append(path)
+
+        def add_file(self, path: str) -> None:
+            self.files.append(path)
+
+    class FakeRun:
+        def __init__(self) -> None:
+            self.summary: dict = {}
+
+        def log(self, data: dict, step: int | None = None) -> None:
+            pass
+
+        def log_artifact(self, artifact: FakeArtifact, aliases: list[str] | None = None) -> None:
+            logged_artifacts.append({"artifact": artifact, "aliases": aliases})
+
+        def finish(self) -> None:
+            pass
+
+    fake_wandb = types.ModuleType("wandb")
+    fake_wandb.Artifact = FakeArtifact  # type: ignore[attr-defined]
+    fake_wandb.Settings = lambda **kw: kw  # type: ignore[attr-defined]
+    fake_wandb.init = lambda **kw: FakeRun()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+    monkeypatch.delenv("WANDB_MODE", raising=False)
+
+    cfg = TrainConfig(
+        run_id="unit_art_test",
+        output_dir=str(tmp_path),
+        seed=0,
+        task=TaskConfig(num_tasks=8),
+        model=ModelConfig(),
+        optim=OptimizerConfig(name="adam", lr=1e-3),
+        batch_size=32,
+        total_steps=4,
+        eval_every=2,
+        eval_batches=1,
+        eval_batch_size=32,
+        save_checkpoints=True,
+        save_best_checkpoint=True,
+        log_wandb_artifacts=True,
+        use_compile=False,
+        device="cpu",
+        wandb_project="test-proj",
+    )
+    summary = run_training(cfg)
+    assert summary["status"] == "completed"
+    assert summary["wandb_artifact"] == "model-unit_art_test:latest"
+    assert len(logged_artifacts) == 1
+    art = logged_artifacts[0]["artifact"]
+    assert art.type == "model"
+    assert len(art.dirs) == 1
+    assert any(f.endswith("config.json") for f in art.files)
+    assert "latest" in logged_artifacts[0]["aliases"]

@@ -22,7 +22,7 @@ End-to-end, resumable PyTorch codebase for **CS 182** comparing **SGD with momen
 > tmux attach -t icl_opt       # detach anytime with Ctrl+B, then D
 > ```
 >
-> **3. When finished:** The EC2 instance stops itself automatically (`sudo shutdown -h now`, preserving your EBS disk while halting GPU billing). All model weights, JSONs, and plots are already uploaded to W&B (`cs182-icl-optimizers`).
+> **3. When finished:** The EC2 instance stops itself automatically (`sudo shutdown -h now`, preserving your EBS disk while halting GPU billing). All model weights, JSONs, and plots are already uploaded to W&B (`https://wandb.ai/cs182-proj/icl_regression`).
 > *(To disable auto-stop while debugging, pass `AUTO_SHUTDOWN=0 WORKERS_PER_GPU=4 bash scripts/run_ec2.sh`. If interrupted, re-running automatically resumes.)*
 
 ---
@@ -174,7 +174,7 @@ ls experiments/main/runs/*/summary.json 2>/dev/null | wc -l
 tail -n 30 experiments/main/runs/<run_id>/train.log
 ```
 
-You can also track every pilot and E1 run live in your Weights & Biases dashboard under project **`cs182-icl-optimizers`** (grouped by `stage1_pilot`, `e1_sgd`, `e1_adam`, `e1_muon`, and `summary`).
+You can also track every pilot and E1 run live in your Weights & Biases dashboard at **`https://wandb.ai/cs182-proj/icl_regression`** (grouped by `stage1_pilot`, `e1_sgd`, `e1_adam`, `e1_muon`, and `summary`).
 
 ### Resume After Any Interruption
 Every completed training run writes an atomic `summary.json`. If the instance reboots, you hit `Ctrl+C`, or you want to add `--full-3seed` later, **simply re-run the exact same command**:
@@ -201,7 +201,7 @@ from icl_opt.config import ModelConfig
 from icl_opt.model import InContextRegressionGPT2
 
 api = wandb.Api()
-artifact = api.artifact("cs182-icl-optimizers/model-e1_muon_M_2048_bs256_s0:latest")
+artifact = api.artifact("cs182-proj/icl_regression/model-e1_muon_M_2048_bs256_s0:latest")
 ckpt_dir = artifact.download()
 
 ckpt = torch.load(f"{ckpt_dir}/step_0500000.pt", map_location="cpu", weights_only=False)
@@ -251,7 +251,8 @@ uv run icl-train \
   --batch-size 256 \
   --total-steps 500000 \
   --seed 0 \
-  --wandb-project cs182-icl-optimizers
+  --wandb-entity cs182-proj \
+  --wandb-project icl_regression
 ```
 
 ---
@@ -305,8 +306,8 @@ Key options for `uv run icl-pipeline`:
 | `--finite-ckpt-every` | `0` | Periodic checkpoint interval for finite-$M$ runs (`0` = save `best_ridge.pt` + final only). |
 | `--no-wandb-artifacts` | `False` | Disable uploading model weights & results as W&B Artifacts. |
 | `--no-compile` | `False` | Disable `torch.compile` (useful if debugging or on older GPUs). |
-| `--wandb-project` | `cs182-icl-optimizers` | Weights & Biases project name. |
-| `--wandb-entity` | `None` | Optional W&B team/username. |
+| `--wandb-project` | `icl_regression` | Weights & Biases project name. |
+| `--wandb-entity` | `cs182-proj` | Weights & Biases entity (team/username). |
 | `--no-wandb` | `False` | Disable W&B completely. |
 | `--s3-uri` | `None` | Optional `s3://bucket/prefix` synced via AWS CLI at the end of Stage 6. |
 | `--stages` | `0 1 2 3 4 5 6` | Subset of stages to execute. |
