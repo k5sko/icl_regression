@@ -798,7 +798,7 @@ def main() -> None:
     parser.add_argument("--optimizers", type=str, nargs="+", default=["sgd", "adam", "muon"])
     parser.add_argument("--no-ema", action="store_true", help="Disable EMA weight evaluation.")
     parser.add_argument("--ema-decay", type=float, default=0.999)
-    parser.add_argument("--workers-per-gpu", type=int, default=4)
+    parser.add_argument("--workers-per-gpu", type=int, default=6)
     parser.add_argument(
         "--full-multiseed",
         action="store_true",

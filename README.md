@@ -2,9 +2,9 @@
 
 End-to-end, resumable PyTorch codebase for **CS 182** comparing **SGD with momentum**, **Adam**, and **Muon** (all without weight decay) on the Raventós et al. (2023) / Wurgaft et al. (2025) / Garg et al. (2022) in-context linear regression testbed.
 
-> ### ⚡ TL;DR — Exact Commands to Run Everything on Lambda Labs
+> ### ⚡ TL;DR — Exact Commands to Run Everything on Lambda Labs (`2× A100`)
 >
-> Rent a **`4× A100 (40 GB PCIe)`** (~$7.96/hr, **~2–4.5 hrs / ~$16–$36** for the full revised 5-seed protocol) — or a **`1× A100 (40 GB PCIe)`** (~$1.99/hr, **~7–14 hrs / ~$14–$28** overnight) on [Lambda Cloud](https://cloud.lambdalabs.com/).
+> Rent a **`2× A100 (40 GB PCIe)`** (~$3.98/hr, **~4–8 hrs / ~$16–$32** for the full revised 5-seed protocol) — or a **`1× A100 (40 GB PCIe)`** (~$1.99/hr, **~7–14 hrs / ~$14–$28** overnight) on [Lambda Cloud](https://cloud.lambdalabs.com/).
 >
 > **1. Push this repo to GitHub/Git, then SSH into your Lambda instance, clone, and bootstrap:**
 > ```bash
@@ -22,8 +22,8 @@ End-to-end, resumable PyTorch codebase for **CS 182** comparing **SGD with momen
 > # Optional 3-second W&B sanity check before starting:
 > uv run python -c "import os, wandb; r = wandb.init(entity='cs182-proj', project='icl_regression', name='check'); print(r.get_project_url()); r.finish()"
 >
-> # Launch everything (4 workers/GPU on 4xA100, or 6 workers/GPU on 1xA100):
-> WORKERS_PER_GPU=4 bash scripts/run_lambda.sh
+> # Launch everything (defaults to 6 workers/GPU = 12 workers on 2x A100):
+> bash scripts/run_lambda.sh
 > ```
 >
 > **3. Monitor anytime (safe to close your laptop):**
@@ -33,7 +33,7 @@ End-to-end, resumable PyTorch codebase for **CS 182** comparing **SGD with momen
 >
 > **4. Done automatically:** Every model checkpoint (`best_ridge.pt` + final `step_0500000.pt` + all $M=\infty$ trajectory checkpoints), JSON summary, `report.md`, and NeurIPS-style figure is uploaded to **[`https://wandb.ai/cs182-proj/icl_regression`](https://wandb.ai/cs182-proj/icl_regression)**, and `run_lambda.sh` **automatically terminates your Lambda instance via the Lambda Cloud API 60s after uploads finish** so billing stops immediately.
 >
-> *(To keep the VM alive after finishing, pass `AUTO_TERMINATE=0 WORKERS_PER_GPU=4 bash scripts/run_lambda.sh`.)*
+> *(To keep the VM alive after finishing, pass `AUTO_TERMINATE=0 bash scripts/run_lambda.sh`.)*
 
 ---
 
@@ -74,9 +74,9 @@ Total workload for the revised 5-seed protocol (~16 pilot runs @ 500K + 51 seed-
 
 | Lambda Cloud Instance | Rate (On-Demand) | `--workers-per-gpu` | Est. Time (Proposal Default) | Est. Cost (Proposal Default) |
 |---|---:|---:|---:|---:|
-| **`4× A100 (40 GB PCIe)`** *(Best overall)* | ~$7.96/hr | **4** (16 workers) | **~2–4.5 h** | **~$16–$36** |
+| **`2× A100 (40 GB PCIe)`** *(Default / best availability)* | ~$3.98/hr | **6** (12 workers) | **~4–8 h** | **~$16–$32** |
 | **`1× A100 (40 GB PCIe)`** *(Cheapest / overnight)* | ~$1.99/hr | **6** (6 workers) | **~7–14 h** | **~$14–$28** |
-| `2× A100 (40 GB PCIe)` *(Great fallback)* | ~$3.98/hr | 4–6 | ~4–8 h | ~$16–$32 |
+| `4× A100 (40 GB PCIe)` *(Fastest when in stock)* | ~$7.96/hr | 4 (16 workers) | ~2–4.5 h | ~$16–$36 |
 | `1× A10 (24 GB)` | ~$1.29/hr | 4 | ~14–24 h | ~$18–$31 |
 | `1× H100 (80 GB PCIe)` | ~$3.79/hr | 6–8 | ~5–9 h | ~$19–$34 |
 
@@ -88,7 +88,7 @@ Total workload for the revised 5-seed protocol (~16 pilot runs @ 500K + 51 seed-
 
 ### Step 3.1 — Launch the Lambda Instance
 1. Log in to [Lambda Cloud](https://cloud.lambdalabs.com/) and add your SSH public key under **SSH Keys**.
-2. Click **Launch instance** and choose **`4× A100 (40 GB PCIe)`** (or **`1× A100 (40 GB PCIe)`** / **`2× A100`**).
+2. Click **Launch instance** and choose **`2× A100 (40 GB PCIe)`** (or **`1× A100`** / **`4× A100`** — the pipeline auto-detects GPU count).
 3. *(Optional)* Attach a **Persistent Filesystem** if you also want raw local files (`metrics.jsonl`, `checkpoints/`) to persist after the VM terminates—though note that **all model weights, JSONs, and plots are already uploaded to W&B Artifacts automatically**.
 4. Copy your **Lambda Cloud API Key** from **API Keys** in the Lambda sidebar (needed for auto-termination).
 
@@ -120,13 +120,13 @@ r.finish()
 ### Step 3.4 — Optional 20-Second GPU Benchmark
 Measure your exact node's steps/sec and ETA before starting the full run:
 ```bash
-uv run icl-pipeline --stages 0 --exp-dir experiments/main --workers-per-gpu 4 --no-wandb
+uv run icl-pipeline --stages 0 --exp-dir experiments/main --workers-per-gpu 6 --no-wandb
 ```
 
 ### Step 3.5 — Launch the Full Pipeline in `tmux` (with Auto-Terminate)
 ```bash
-# Default: constant LR + warmup + EMA, 5 seeds (seed 0 full grid + seeds 2-5 around thresholds), auto-terminates VM
-WORKERS_PER_GPU=4 bash scripts/run_lambda.sh
+# Default: constant LR + warmup + EMA, 5 seeds, 6 workers/GPU (12 workers on 2x A100), auto-terminates VM
+bash scripts/run_lambda.sh
 ```
 
 **Important Lambda billing note:** On Lambda Labs, `sudo shutdown -h now` does **not** stop billing (it puts the VM in an "Alert" state). `scripts/run_lambda.sh` instead uses the **Lambda Cloud REST API** (`POST /api/v1/instance-operations/terminate`):
@@ -138,16 +138,16 @@ WORKERS_PER_GPU=4 bash scripts/run_lambda.sh
 **Common launch variations:**
 ```bash
 # Variant A: Run all 5 seeds on the entire 17-point grid (no threshold focusing)
-WORKERS_PER_GPU=4 EXTRA_ARGS="--full-multiseed" bash scripts/run_lambda.sh
+EXTRA_ARGS="--full-multiseed" bash scripts/run_lambda.sh
 
 # Variant B: Skip the 10-run Raventós et al. [2] replication check
-WORKERS_PER_GPU=4 EXTRA_ARGS="--no-raventos-check" bash scripts/run_lambda.sh
+EXTRA_ARGS="--no-raventos-check" bash scripts/run_lambda.sh
 
-# Variant C: On a 1x A100 (pack 6 workers on the single GPU)
-WORKERS_PER_GPU=6 bash scripts/run_lambda.sh
+# Variant C: Lower worker packing if you prefer extra VRAM/CPU headroom
+WORKERS_PER_GPU=4 bash scripts/run_lambda.sh
 
 # Variant D: Keep instance alive after finishing (disable auto-terminate)
-AUTO_TERMINATE=0 WORKERS_PER_GPU=4 bash scripts/run_lambda.sh
+AUTO_TERMINATE=0 bash scripts/run_lambda.sh
 ```
 
 ---
@@ -271,7 +271,7 @@ Key options for `uv run icl-pipeline`:
 | `--seeds` | `0 1 2 3 4` | Five random seeds (seed 0 runs full grid; seeds 1..4 run at $M=\infty$ + threshold windows). |
 | `--optimizers` | `sgd adam muon` | Subset of optimizers to run. |
 | `--no-ema` | `False` | Evaluate raw weights instead of EMA weights (`ema_decay=0.999`). |
-| `--workers-per-gpu` | `4` | Concurrent worker processes packed onto each GPU. |
+| `--workers-per-gpu` | `6` | Concurrent worker processes packed onto each GPU (12 total on `2× A100`). |
 | `--full-multiseed` | `False` | Run all seeds on the entire 17-point grid instead of focusing seeds 2–5 around thresholds. |
 | `--no-raventos-check` | `False` | Skip the optional 10-run Raventós et al. [2] replication check (Adam, triangle LR, BS 256/512). |
 | `--finite-ckpt-every` | `0` | Periodic checkpoint interval for finite-$M$ runs (`0` = save `best_ridge.pt` + final only). |
@@ -295,6 +295,6 @@ uv run pytest -v
 ### Troubleshooting on Lambda Labs
 - **Auto-terminate couldn't auto-detect `LAMBDA_INSTANCE_ID`:** Copy your Instance ID from the Lambda Cloud dashboard and launch with `LAMBDA_INSTANCE_ID=<id> WORKERS_PER_GPU=4 bash scripts/run_lambda.sh`.
 - **`torch.compile` slow on the first ~60 seconds:** Normal—Triton compiles kernels once per worker process and caches them, then runs fast. If you hit a Triton/driver mismatch, pass `EXTRA_ARGS="--no-compile"`.
-- **CUDA OOM or CPU contention with many workers:** On `4× A100`, `WORKERS_PER_GPU=4` (16 workers) is the sweet spot; on `1× A100`, `WORKERS_PER_GPU=6` works well. Lower to `2` or `3` if needed.
+- **CUDA OOM or CPU contention with many workers:** Default `WORKERS_PER_GPU=6` (12 workers on `2× A100`) fits easily in 40 GB VRAM/GPU; lower to `4` if you see CPU contention.
 - **W&B auth errors:** Run the 3-second W&B verification snippet in Step 3.3 before launching, or run `uv run wandb login` once interactively.
 - **tmux session already exists:** Attach with `tmux attach -t icl_opt`, kill an old finished session with `tmux kill-session -t icl_opt`, or launch under a new name with `SESSION_NAME=icl_opt_2 bash scripts/run_lambda.sh`.

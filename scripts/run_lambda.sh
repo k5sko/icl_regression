@@ -9,7 +9,7 @@ set -euo pipefail
 SESSION_NAME="${SESSION_NAME:-icl_opt}"
 EXP_DIR="${EXP_DIR:-experiments/main}"
 SCHEDULE="${SCHEDULE:-constant_warmup}"
-WORKERS_PER_GPU="${WORKERS_PER_GPU:-4}"
+WORKERS_PER_GPU="${WORKERS_PER_GPU:-6}"
 WANDB_PROJECT="${WANDB_PROJECT:-icl_regression}"
 WANDB_ENTITY="${WANDB_ENTITY:-cs182-proj}"
 AUTO_TERMINATE="${AUTO_TERMINATE:-1}"

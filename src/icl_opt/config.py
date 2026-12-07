@@ -162,7 +162,7 @@ class PipelineConfig:
     # Optional periodic checkpoint interval for finite-M runs (0 = best_ridge + 500K/final only)
     finite_ckpt_every: int = 0
     log_wandb_artifacts: bool = True
-    workers_per_gpu: int = 4
+    workers_per_gpu: int = 6
     use_compile: bool = True
     wandb_project: str | None = "icl_regression"
     wandb_entity: str | None = "cs182-proj"
