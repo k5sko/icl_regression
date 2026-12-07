@@ -12,9 +12,14 @@ from icl_opt.config import ModelConfig, OptimizerConfig, PipelineConfig, TaskCon
 from icl_opt.data import generate_task_pool, sample_batch, sample_ood_batch
 from icl_opt.diagnostics import compute_activation_diagnostics, compute_weight_diagnostics
 from icl_opt.estimators import dmmse_predictions, ridge_predictions
-from icl_opt.metrics import compute_d_rel, estimate_m_half, estimate_m_star, normalized_mse
+from icl_opt.metrics import compute_d_rel, estimate_m_half, estimate_m_star, is_far_from_both, normalized_mse
 from icl_opt.model import InContextRegressionGPT2
-from icl_opt.optimizers import build_optimizer, lr_multiplier, zeropower_via_newtonschulz5
+from icl_opt.optimizers import (
+    build_optimizer,
+    lr_multiplier,
+    zeropower_via_newtonschulz5,
+    zeropower_via_newtonschulz5_batched,
+)
 from icl_opt.pipeline import run_pipeline
 
 
@@ -74,6 +79,22 @@ def test_newton_schulz_semi_orthogonality_and_muon_groups() -> None:
     # Ensure every trainable parameter is covered exactly once
     total_opt_params = sum(p.numel() for g in opt.param_groups for p in g["params"])
     assert total_opt_params == sum(p.numel() for p in model.parameters())
+    # Verify shape-batched NS5 matches single-matrix NS5 identically
+    g_batch = torch.randn(4, 64, 256)
+    u_batch = zeropower_via_newtonschulz5_batched(g_batch, steps=5)
+    for i in range(4):
+        u_single = zeropower_via_newtonschulz5(g_batch[i], steps=5)
+        assert torch.allclose(u_batch[i], u_single, atol=1e-5)
+    # Verify one full MuonWithAuxAdam step updates both hidden matrices and aux params cleanly
+    tokens, _, y, _ = sample_batch(8, TaskConfig(), device=torch.device("cpu"))
+    w_before_muon = opt.param_groups[0]["params"][0].detach().clone()
+    w_before_aux = opt.param_groups[1]["params"][0].detach().clone()
+    opt.zero_grad()
+    loss = (model(tokens) - y).square().mean()
+    loss.backward()
+    opt.step()
+    assert not torch.allclose(opt.param_groups[0]["params"][0], w_before_muon)
+    assert not torch.allclose(opt.param_groups[1]["params"][0], w_before_aux)
 
 
 def test_lr_schedules() -> None:
@@ -81,6 +102,11 @@ def test_lr_schedules() -> None:
     assert math.isclose(lr_multiplier(0, 100, cfg_cw), 0.1)
     assert math.isclose(lr_multiplier(9, 100, cfg_cw), 1.0)
     assert math.isclose(lr_multiplier(99, 100, cfg_cw), 1.0)
+
+    # Fixed warmup_steps makes 500K and 1M runs identical on shared prefix steps
+    cfg_fixed = OptimizerConfig(schedule="constant_warmup", warmup_steps=20)
+    assert math.isclose(lr_multiplier(4, 100, cfg_fixed), lr_multiplier(4, 200, cfg_fixed))
+    assert math.isclose(lr_multiplier(50, 100, cfg_fixed), lr_multiplier(50, 200, cfg_fixed))
 
     cfg_tri = OptimizerConfig(schedule="one_cycle_triangle")
     assert math.isclose(lr_multiplier(49, 100, cfg_tri), 1.0)
@@ -111,6 +137,14 @@ def test_d_rel_projection_and_threshold_interpolation() -> None:
     m_half = estimate_m_half(ms, [0.9, 0.7, 0.3, 0.1])
     assert m_half["log2_m_half"] is not None
     assert math.isclose(m_half["log2_m_half"], 11.0, rel_tol=1e-6)
+
+    # Off-line filter sets aside runs far from both ridge and dMMSE (e.g., predicting zero)
+    assert is_far_from_both(0.65, 0.65, threshold=0.05) is True
+    assert is_far_from_both(0.01, 0.20, threshold=0.05) is False
+    m_half_filt = estimate_m_half(ms, [0.0, 0.8, 0.2, 0.1], far_from_both_flags=[True, False, False, False])
+    assert m_half_filt["excluded_off_line"] == 1
+    assert m_half_filt["log2_m_half"] is not None
+    assert math.isclose(m_half_filt["log2_m_half"], 11.0, rel_tol=1e-6)
 
 
 def test_ood_skewed_covariance_norm_preservation() -> None:
@@ -143,42 +177,51 @@ def test_model_diagnostics_forward_consistency() -> None:
 
 
 def test_end_to_end_mini_pipeline(tmp_path: Path) -> None:
-    """Smoke-test all stages (1, 2, 3, 4, 5, 6) with tiny step counts on CPU."""
+    """Smoke-test all stages (1..6) matching the revised proposal (EMA, 500K/1M, Muon=Adam aux LR, Raventós check)."""
     import icl_opt.pipeline as pl
 
-    # Temporarily shrink M grids for a fast ~10-second full pipeline test
-    orig_full = pl.default_full_m_grid
+    orig_half = pl.default_m_half_only_grid
     orig_star = pl.default_m_star_grid
-    pl.default_full_m_grid = lambda: [4, 16, 64]
+    orig_rav = pl.default_raventos_check_grid
+    pl.default_m_half_only_grid = lambda: [4]
     pl.default_m_star_grid = lambda: [16, 64]
+    pl.default_raventos_check_grid = lambda: [16, 64]
     try:
         pcfg = PipelineConfig(
             exp_dir=str(tmp_path / "mini_exp"),
             schedule="constant_warmup",
-            total_steps=4,
+            base_steps=4,
+            long_steps=8,
             pilot_steps=4,
             eval_every=2,
             eval_batches=1,
             ood_n_eval=64,
             diag_n_eval=64,
             seeds=[0, 1],
-            optimizers=["adam", "muon"],
+            optimizers=["sgd", "adam", "muon"],
+            sgd_lr_grid=[1e-2],
             adam_lr_grid=[1e-3],
             muon_lr_grid=[1e-2],
-            muon_aux_lr_grid=[1e-3],
-            full_3seed=True,
-            run_step_doubling_check=True,
+            full_multiseed=False,
+            run_raventos_check=True,
             workers_per_gpu=2,
             use_compile=False,
             wandb_project=None,
         )
         run_pipeline(pcfg, stages=[1, 2, 3, 4, 5, 6])
     finally:
-        pl.default_full_m_grid = orig_full
+        pl.default_m_half_only_grid = orig_half
         pl.default_m_star_grid = orig_star
+        pl.default_raventos_check_grid = orig_rav
 
     exp_dir = tmp_path / "mini_exp"
-    assert (exp_dir / "tuned_lrs.json").exists()
+    tuned = json.loads((exp_dir / "tuned_lrs.json").read_text(encoding="utf-8"))
+    # Muon must reuse Adam's tuned LR for its Adam-handled params
+    assert tuned["muon"]["aux_lr"] == tuned["adam"]["lr"]
+    # SGD stays active even if pilot Delta_ridge >= 0.03 (flagged instead of dropped)
+    assert tuned["sgd"]["active"] is True
+    assert "threshold_flagged" in tuned["sgd"]
+
     assert (exp_dir / "ood_results.json").exists()
     assert (exp_dir / "diagnostics_results.json").exists()
     assert (exp_dir / "thresholds.json").exists()
@@ -191,16 +234,23 @@ def test_end_to_end_mini_pipeline(tmp_path: Path) -> None:
     ]:
         assert (exp_dir / "plots" / fig).exists()
 
-    ood = json.loads((exp_dir / "ood_results.json").read_text(encoding="utf-8"))
-    assert len(ood) >= 4
+    thresholds = json.loads((exp_dir / "thresholds.json").read_text(encoding="utf-8"))
+    assert "_raventos_check_adam" in thresholds
 
-    # Verify finite-M runs save both final checkpoint and best_ridge.pt
-    finite_ckpt_dir = exp_dir / "runs" / "e1_adam_M_16_bs256_s0" / "checkpoints"
+    ood = json.loads((exp_dir / "ood_results.json").read_text(encoding="utf-8"))
+    assert len(ood) >= 6
+    assert "rel_ridge_err_all" in ood[0]["probes"]["skewed_cov_p2_nv0.25"]
+    assert ood[0]["uses_ema"] is True
+
+    # Verify finite-M long run saves best_ridge.pt, midpoint (base_steps=4), and final (long_steps=8) EMA checkpoints
+    finite_ckpt_dir = exp_dir / "runs" / "e1_adam_M_16_bs256_8_s0" / "checkpoints"
     assert (finite_ckpt_dir / "best_ridge.pt").exists()
     assert (finite_ckpt_dir / "step_0000004.pt").exists()
+    assert (finite_ckpt_dir / "step_0000008.pt").exists()
 
-    # Verify checkpoints reload cleanly into InContextRegressionGPT2
-    ckpt = torch.load(finite_ckpt_dir / "best_ridge.pt", map_location="cpu", weights_only=False)
+    ckpt = torch.load(finite_ckpt_dir / "step_0000008.pt", map_location="cpu", weights_only=False)
+    assert ckpt["uses_ema"] is True
+    assert "raw_model_state_dict" in ckpt
     reloaded = InContextRegressionGPT2(ModelConfig(**ckpt["config"]["model"]))
     reloaded.load_state_dict(ckpt["model_state_dict"])
     assert "step" in ckpt and "eval_metrics" in ckpt

@@ -1,4 +1,11 @@
-"""Experiment E2: Out-of-distribution probes on M=inf checkpoints (Garg et al., 2022)."""
+"""Experiment E2: Out-of-distribution probes on M=inf checkpoints (Garg et al., 2022).
+
+Per revised proposal:
+  - Query scaled by 1/16 to 16; all inputs scaled by 1/3 to 3; skewed input covariance
+    (eigenvalues proportional to 1/i^2 in a random basis, rescaled to training input norm).
+  - Primary error metric: squared gap to ridge on the shifted prompt, divided by ridge's
+    mean squared prediction so that scales are comparable across shifts.
+"""
 
 from __future__ import annotations
 
@@ -100,30 +107,31 @@ def evaluate_checkpoint_ood(
             preds_list.append(model(tokens[i : i + batch_size].to(device)))
         preds = torch.cat(preds_list, dim=0)
 
-        # All-prefix error relative to ridge
+        # Raw squared gap to ridge & ridge's mean squared prediction
+        mse_all = float((preds - ridge).square().mean().item())
+        ridge_msq_all = float(ridge.square().mean().item())
+        mse_last = float((preds[:, -1] - ridge[:, -1]).square().mean().item())
+        ridge_msq_last = float(ridge[:, -1].square().mean().item())
+
+        # Proposal primary metric: squared gap to ridge divided by ridge's mean squared prediction
+        rel_ridge_err_all = mse_all / max(ridge_msq_all, 1e-12)
+        rel_ridge_err_last = mse_last / max(ridge_msq_last, 1e-12)
+
         delta_ridge_all = normalized_mse(preds, ridge, dim)
-        loss_all = normalized_mse(preds, y, dim)
+        delta_ridge_last = mse_last / float(dim)
 
-        # Final-query (k = K) error relative to ridge (essential for query_scale!)
-        delta_ridge_last = float((preds[:, -1] - ridge[:, -1]).square().mean().item() / float(dim))
-        loss_last = float((preds[:, -1] - y[:, -1]).square().mean().item() / float(dim))
-
-        # Scale-normalized error (divides by shift_param^2 for scaling probes, matching Garg et al.)
-        scale_sq = (
-            float(item["shift_param"]) ** 2
-            if item["shift_type"] in ("query_scale", "input_scale")
-            else 1.0
-        )
         results[name] = {
             "shift_type": item["shift_type"],
             "shift_param": float(item["shift_param"]),
             "noise_var": float(item["noise_var"]),
+            "rel_ridge_err_all": rel_ridge_err_all,
+            "rel_ridge_err_last": rel_ridge_err_last,
+            "ridge_msq_all": ridge_msq_all,
+            "ridge_msq_last": ridge_msq_last,
             "delta_ridge_all": delta_ridge_all,
-            "delta_ridge_all_scaled": delta_ridge_all / scale_sq,
             "delta_ridge_last": delta_ridge_last,
-            "delta_ridge_last_scaled": delta_ridge_last / scale_sq,
-            "loss_all": loss_all,
-            "loss_last": loss_last,
+            "loss_all": normalized_mse(preds, y, dim),
+            "loss_last": float((preds[:, -1] - y[:, -1]).square().mean().item() / float(dim)),
         }
 
     return {
@@ -132,7 +140,9 @@ def evaluate_checkpoint_ood(
         "optimizer": cfg_dict["optim"]["name"],
         "seed": int(cfg_dict["seed"]),
         "step": int(ckpt["step"]),
+        "uses_ema": bool(ckpt.get("uses_ema", False)),
         "id_delta_ridge": results["id_nv0.25"]["delta_ridge_all"],
+        "id_rel_ridge_err": results["id_nv0.25"]["rel_ridge_err_all"],
         "probes": results,
     }
 
@@ -143,7 +153,7 @@ def evaluate_runs_ood(
     device_str: str = "auto",
     n_eval: int = 2048,
 ) -> list[dict]:
-    """Evaluate all checkpoints across a list of M=inf run directories."""
+    """Evaluate all step_*.pt checkpoints across a list of M=inf run directories."""
     device = resolve_device(device_str)
     suite = build_ood_suite(n_eval=n_eval)
 

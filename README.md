@@ -2,37 +2,47 @@
 
 End-to-end, resumable PyTorch codebase for **CS 182** comparing **SGD with momentum**, **Adam**, and **Muon** (all without weight decay) on the Raventós et al. (2023) / Wurgaft et al. (2025) / Garg et al. (2022) in-context linear regression testbed.
 
-> ### ⚡ TL;DR — Exact Commands to Run Everything on AWS EC2
+> ### ⚡ TL;DR — Exact Commands to Run Everything on Lambda Labs
 >
-> Spin up a **`g6.12xlarge`** (4× L4) or **`g5.12xlarge`** (4× A10G) with *Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04)* and ≥ 60 GB EBS (~4–7 hrs total, ~$25–45).
+> Rent a **`4× A100 (40 GB PCIe)`** (~$7.96/hr, **~2–4.5 hrs / ~$16–$36** for the full revised 5-seed protocol) — or a **`1× A100 (40 GB PCIe)`** (~$1.99/hr, **~7–14 hrs / ~$14–$28** overnight) on [Lambda Cloud](https://cloud.lambdalabs.com/).
 >
-> **1. SSH into EC2, clone the repo, install dependencies, set your W&B key, and launch in `tmux`:**
+> **1. Push this repo to GitHub/Git, then SSH into your Lambda instance, clone, and bootstrap:**
 > ```bash
-> ssh -i /path/to/key.pem ubuntu@<EC2_IP>
+> ssh -A ubuntu@<LAMBDA_IP>           # -A forwards your SSH key for private git repos
 > git clone <YOUR_REPO_URL> cs182_research
 > cd cs182_research
-> bash scripts/ec2_setup.sh
->
-> export WANDB_API_KEY="your_wandb_api_key_here"
-> WORKERS_PER_GPU=4 bash scripts/run_ec2.sh
+> bash scripts/lambda_setup.sh
 > ```
 >
-> **2. Monitor (optional — safe to close your laptop; EC2 automatically stops 60s after the job finishes):**
+> **2. Export your W&B + Lambda API keys and launch in `tmux`:**
+> ```bash
+> export WANDB_API_KEY="your_wandb_api_key_here"
+> export LAMBDA_API_KEY="your_lambda_api_key_here"   # auto-terminates VM when finished!
+>
+> # Optional 3-second W&B sanity check before starting:
+> uv run python -c "import os, wandb; r = wandb.init(entity='cs182-proj', project='icl_regression', name='check'); print(r.get_project_url()); r.finish()"
+>
+> # Launch everything (4 workers/GPU on 4xA100, or 6 workers/GPU on 1xA100):
+> WORKERS_PER_GPU=4 bash scripts/run_lambda.sh
+> ```
+>
+> **3. Monitor anytime (safe to close your laptop):**
 > ```bash
 > tmux attach -t icl_opt       # detach anytime with Ctrl+B, then D
 > ```
 >
-> **3. When finished:** The EC2 instance stops itself automatically (`sudo shutdown -h now`, preserving your EBS disk while halting GPU billing). All model weights, JSONs, and plots are already uploaded to W&B (`https://wandb.ai/cs182-proj/icl_regression`).
-> *(To disable auto-stop while debugging, pass `AUTO_SHUTDOWN=0 WORKERS_PER_GPU=4 bash scripts/run_ec2.sh`. If interrupted, re-running automatically resumes.)*
+> **4. Done automatically:** Every model checkpoint (`best_ridge.pt` + final `step_0500000.pt` + all $M=\infty$ trajectory checkpoints), JSON summary, `report.md`, and NeurIPS-style figure is uploaded to **[`https://wandb.ai/cs182-proj/icl_regression`](https://wandb.ai/cs182-proj/icl_regression)**, and `run_lambda.sh` **automatically terminates your Lambda instance via the Lambda Cloud API 60s after uploads finish** so billing stops immediately.
+>
+> *(To keep the VM alive after finishing, pass `AUTO_TERMINATE=0 WORKERS_PER_GPU=4 bash scripts/run_lambda.sh`.)*
 
 ---
 
 ## Table of Contents
 
 1. [What the Pipeline Runs](#1-what-the-pipeline-runs)
-2. [Choosing an AWS EC2 Instance (< 24 Hours)](#2-choosing-an-aws-ec2-instance--24-hours)
-3. [Step-by-Step: Running Everything on AWS EC2](#3-step-by-step-running-everything-on-aws-ec2)
-4. [Monitoring, Resuming, and Downloading Results](#4-monitoring-resuming-and-downloading-results)
+2. [Choosing a Lambda Labs GPU Instance](#2-choosing-a-lambda-labs-gpu-instance)
+3. [Step-by-Step: Running Everything on Lambda Labs](#3-step-by-step-running-everything-on-lambda-labs)
+4. [Monitoring, Resuming & Pulling Weights/Plots from W&B](#4-monitoring-resuming--pulling-weightsplots-from-wb)
 5. [Running Individual Stages or Single Runs](#5-running-individual-stages-or-single-runs)
 6. [Output Files Produced](#6-output-files-produced)
 7. [CLI Reference](#7-cli-reference)
@@ -46,198 +56,157 @@ The automated runner (`icl-pipeline`) executes **7 resumable stages** end to end
 
 | Stage | Name | What It Does |
 |---:|---|---|
-| **0** | `benchmark` | Runs a 300-step GPU benchmark for SGD, Adam, and Muon at BS=256 & BS=512 and prints measured throughput + projected wall-clock hours. |
-| **1** | `pilot` | Tunes each optimizer's LR at $M=\infty, B=256$ (100K steps), including a 2-pass coordinate sweep over Muon's matrix LR and auxiliary Adam LR (Wen et al., 2026). Automatically drops SGD only if it fails to reach ridge-level loss ($\Delta_{\mathrm{ridge}} > 0.05$). |
-| **2** | `grid_seed0` | Runs seed 0 across the full E1 task-diversity grid: $M \in \{2^2 \dots 2^{15}\}$ at $B=256$, $M \in \{2^9 \dots 2^{15}\}$ at $B=512$, and $M=\infty$ at $B=256$ (with dense checkpoints saved for E2). |
-| **3** | `grid_multiseed` | Runs seeds 1 and 2 on auto-focused transition windows around each optimizer's detected $M^*$ and $M_{1/2}$ + anchors + $M=\infty$ (or all 234 cells with `--full-3seed`), plus a 1-seed **step-doubling sanity check** ($B=256$, 1M steps) near $M^*$. |
-| **4** | `eval_ood` | Runs E2 out-of-distribution probes (query scaling $1/16\text{--}16$, input scaling $1/3\text{--}3$, trace-normalized skewed covariance $\lambda_i \propto 1/i^2$; both $\sigma^2=0.25$ and noiseless $\sigma^2=0$) on every saved $M=\infty$ checkpoint. |
-| **5** | `diagnostics` | Runs zero-training-cost mechanistic probes on final $M=\infty$ checkpoints: weight spectral norm & stable rank, final LayerNorm readout cap, layer-wise hidden-state effective rank (eRank), and per-head contribution asymmetry. |
-| **6** | `plot` | Generates 4 publication-ready NeurIPS-style figures (`png` + `pdf`), `thresholds.json`, and `report.md` (with automatic seed-spread separation checks), logs figures to W&B, and optionally syncs to S3. |
+| **0** | `benchmark` | Runs a 300-step GPU benchmark for SGD, Adam, and Muon at BS=256 and prints measured steps/s + exact projected wall-clock hours. |
+| **1** | `pilot` | Tunes LR once at $M=\infty, B=256$ (500K steps, constant LR + warmup + EMA). Muon reuses Adam's tuned LR for its Adam-handled parameters. SGD stays in the comparison either way (thresholds flagged if pilot $\Delta_{\mathrm{ridge}} \ge 0.03$). |
+| **2** | `grid_seed0` | Runs seed 0 across the full E1 grid at fixed $B=256$: $M \in \{2^2 \dots 2^8\}$ and $M=\infty$ to **500K steps**; $M \in \{2^9 \dots 2^{15}\}$ to **1M steps** (read at both 500K and 1M from the same run for $M^*$ and $M_{1/2}$ drift). Auto-checks bracketing and extends if needed. |
+| **3** | `grid_multiseed` | Runs **seeds 2–5** (0-indexed `1..4`, 5 seeds total) at $M=\infty$ and around each optimizer's $M^*$ and $M_{1/2}$ windows, plus the optional **10-run Raventós et al. [2] replication check** (Adam, triangle LR, BS 256 & 512 at 5 $M$ values around $2^{11.5}$, seed 0). |
+| **4** | `eval_ood` | Runs E2 out-of-distribution probes (query scaling $1/16\text{--}16$, input scaling $1/3\text{--}3$, trace-normalized skewed covariance $\lambda_i \propto 1/i^2$) on every saved $M=\infty$ EMA checkpoint, normalized by ridge's mean squared prediction $\mathbb{E}[\hat{y}_{\mathrm{ridge}}^2]$. |
+| **5** | `diagnostics` | Runs zero-training-cost mechanistic probes on final $M=\infty$ EMA checkpoints: weight spectral norm & stable rank, final LayerNorm readout cap, layer-wise hidden-state effective rank (eRank), and per-head contribution asymmetry. |
+| **6** | `plot` | Generates 4 publication-ready NeurIPS-style figures (`png` + `pdf`), `thresholds.json` ($M^*$, $M_{1/2}$ at 500K & 1M, off-line filter, Raventós check), and `report.md`, and uploads figures + a `results` artifact to W&B. |
 
 ---
 
-## 2. Choosing an AWS EC2 Instance (< 24 Hours)
+## 2. Choosing a Lambda Labs GPU Instance
 
-The 4-layer width-64 GPT-2 (~205K params, sequence length 32) uses `< 250 MB` VRAM per process and is **kernel-launch bound**. The pipeline saturates each GPU by packing multiple concurrent worker processes per GPU (`--workers-per-gpu`).
+The 4-layer width-64 GPT-2 (~205K params, sequence length 32) uses `< 250 MB` VRAM per process and ~10 GFLOPs/step (~64 µs of A100 compute). Our implementation batches Muon's 24 Newton-Schulz orthogonalizations into 3 shape-batched `bmm` calls, uses fused CUDA Adam, eliminates per-step CPU–GPU syncs, and packs multiple worker processes per GPU (`--workers-per-gpu`).
 
-Total workload:
-- **Default auto-focused 3-seed mode**: ~18 pilot runs (100K) + ~150 E1 runs (500K) + ~9 step checks (1M) $\approx$ **90M steps**.
-- **Full 3-seed mode (`--full-3seed`)**: all 234 E1 runs + pilot + step checks $\approx$ **128M steps**.
+Total workload for the revised 5-seed protocol (~16 pilot runs @ 500K + 51 seed-0 runs + ~95 focused seeds 2–5 runs + 10 Raventós check runs) is **~130M training steps** (nearly all at light `BS=256`).
 
-| AWS EC2 Instance | GPUs | `--workers-per-gpu` | Est. Aggregate Speed | Est. Time (Default) | Est. Time (`--full-3seed`) | Est. On-Demand Cost |
-|---|---:|---:|---:|---:|---:|---|
-| `g5.xlarge` / `g6.xlarge` | 1× A10G / L4 | 4 | ~1,000–1,600 steps/s | ~16–25 h *(tight)* | ~22–35 h | ~$20–30 |
-| **`g6.12xlarge`** *(Recommended)* | **4× L4** | **4** (16 workers) | **~4,000–6,400 steps/s** | **~4–7 hours** | **~6–9 hours** | **~$25–35** |
-| **`g5.12xlarge`** *(Alternative)* | **4× A10G** | **4** (16 workers) | **~4,000–6,400 steps/s** | **~4–7 hours** | **~6–9 hours** | **~$30–45** |
-| `p4d.24xlarge` / `g5.48xlarge` | 8× A100 / A10G | 6 (48 workers) | ~12,000–20,000 steps/s | ~1.5–2.5 hours | ~2–3 hours | Higher/hr, fast burst |
+| Lambda Cloud Instance | Rate (On-Demand) | `--workers-per-gpu` | Est. Time (Proposal Default) | Est. Cost (Proposal Default) |
+|---|---:|---:|---:|---:|
+| **`4× A100 (40 GB PCIe)`** *(Best overall)* | ~$7.96/hr | **4** (16 workers) | **~2–4.5 h** | **~$16–$36** |
+| **`1× A100 (40 GB PCIe)`** *(Cheapest / overnight)* | ~$1.99/hr | **6** (6 workers) | **~7–14 h** | **~$14–$28** |
+| `2× A100 (40 GB PCIe)` *(Great fallback)* | ~$3.98/hr | 4–6 | ~4–8 h | ~$16–$32 |
+| `1× A10 (24 GB)` | ~$1.29/hr | 4 | ~14–24 h | ~$18–$31 |
+| `1× H100 (80 GB PCIe)` | ~$3.79/hr | 6–8 | ~5–9 h | ~$19–$34 |
 
-> **Recommended AMI:** AWS *Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04)* with **≥ 50 GB gp3 EBS** storage.
+> **Why not `8× A100`?** Stage 1 runs in two passes (11 Adam/SGD jobs, then 5 Muon jobs), and Stages 4–6 run on 1 GPU, so most of an `8× A100` sits idle during barriers—making `4× A100` (or `1× A100` overnight) cheaper and higher utilization.
 
 ---
 
-## 3. Step-by-Step: Running Everything on AWS EC2
+## 3. Step-by-Step: Running Everything on Lambda Labs
 
-### Step 3.1 — Launch the EC2 Instance
-1. In the AWS EC2 Console, click **Launch instance**.
-2. **AMI:** Select **Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 22.04)**.
-3. **Instance type:** Select **`g6.12xlarge`** (4× L4) or **`g5.12xlarge`** (4× A10G).
-   - *(Note: If AWS says your G-instance vCPU quota is 0, request a Service Quota increase for "Running On-Demand G and VT instances" to at least 48 vCPUs for `12xlarge`, or 4 vCPUs for `xlarge`.)*
-4. **Key pair:** Select or create an SSH `.pem` key pair.
-5. **Storage:** Set root EBS volume to **60 GB gp3** (checkpoints + logs take `< 5 GB`, but PyTorch + CUDA wheels need ~10 GB).
-6. Launch and note the instance's **Public IPv4 address** (`<EC2_IP>`).
+### Step 3.1 — Launch the Lambda Instance
+1. Log in to [Lambda Cloud](https://cloud.lambdalabs.com/) and add your SSH public key under **SSH Keys**.
+2. Click **Launch instance** and choose **`4× A100 (40 GB PCIe)`** (or **`1× A100 (40 GB PCIe)`** / **`2× A100`**).
+3. *(Optional)* Attach a **Persistent Filesystem** if you also want raw local files (`metrics.jsonl`, `checkpoints/`) to persist after the VM terminates—though note that **all model weights, JSONs, and plots are already uploaded to W&B Artifacts automatically**.
+4. Copy your **Lambda Cloud API Key** from **API Keys** in the Lambda sidebar (needed for auto-termination).
 
 ### Step 3.2 — SSH In, Clone the Repo, and Bootstrap
 ```bash
-ssh -i /path/to/your-key.pem ubuntu@<EC2_IP>
+ssh ubuntu@<LAMBDA_IP>
 git clone <YOUR_REPO_URL> cs182_research
 cd cs182_research
-bash scripts/ec2_setup.sh
+bash scripts/lambda_setup.sh
 ```
+*(If using a Lambda Persistent Filesystem mounted at e.g. `~/my-fs`, clone inside `~/my-fs/cs182_research` instead.)*
 
-`ec2_setup.sh` verifies `nvidia-smi`, installs `uv` and `tmux` if needed, runs `uv sync --extra dev` (Python 3.12 + PyTorch CUDA + W&B + matplotlib + scipy), and confirms PyTorch detects all GPUs.
+### Step 3.3 — Export API Keys & Verify W&B Project
+Everything defaults to **`https://wandb.ai/cs182-proj/icl_regression`**:
 
-### Step 3.3 — Set Your Weights & Biases API Key
 ```bash
-export WANDB_API_KEY="paste_your_wandb_api_key_here"
+export WANDB_API_KEY="your_wandb_api_key_here"
+export LAMBDA_API_KEY="your_lambda_api_key_here"
+
+# Quick 3-second check that W&B writes to cs182-proj/icl_regression:
+uv run python -c "
+import wandb
+r = wandb.init(entity='cs182-proj', project='icl_regression', name='connection_check')
+print('Verified W&B project URL:', r.get_project_url())
+r.finish()
+"
 ```
-*(Optional: if you want to log to a team W&B account rather than your personal entity, add `--wandb-entity your_team` via `EXTRA_ARGS` below.)*
 
-### Step 3.4 — Run a 20-Second GPU Benchmark First (Recommended)
-Before launching the full run, run **Stage 0 only** to measure real throughput on your exact GPU and verify how many workers per GPU (`4` vs `6`) gives the fastest ETA:
-
+### Step 3.4 — Optional 20-Second GPU Benchmark
+Measure your exact node's steps/sec and ETA before starting the full run:
 ```bash
 uv run icl-pipeline --stages 0 --exp-dir experiments/main --workers-per-gpu 4 --no-wandb
 ```
 
-Look at the printed line:
-```text
-[Benchmark] 16 slots @ 350.0 steps/s each -> ~4.5h estimated for 155 runs of 500000 steps.
-```
-If GPU utilization in `nvidia-smi` is still `< 75%` and VRAM is low, you can bump `WORKERS_PER_GPU=6`.
-
-### Step 3.5 — Launch the Full Pipeline in `tmux`
-Use `scripts/run_ec2.sh` so training keeps running even if SSH drops, and **automatically stops the EC2 instance 60 seconds after the job completes** (`AUTO_SHUTDOWN=1` by default):
-
+### Step 3.5 — Launch the Full Pipeline in `tmux` (with Auto-Terminate)
 ```bash
-# Standard run (constant LR + 5% warmup, auto-focused 3 seeds, 4 workers/GPU, auto-stops EC2 when done):
-WORKERS_PER_GPU=4 bash scripts/run_ec2.sh
+# Default: constant LR + warmup + EMA, 5 seeds (seed 0 full grid + seeds 2-5 around thresholds), auto-terminates VM
+WORKERS_PER_GPU=4 bash scripts/run_lambda.sh
 ```
 
-> **Auto-shutdown safety rules:**
-> - On normal completion (exit code `0`) or a crash after running `>= 120s`, `run_ec2.sh` flushes disk (`sync`), waits 60s (`Ctrl+C` in `tmux` cancels it), and runs `sudo shutdown -h now` (stops the instance and halts GPU billing while preserving the EBS volume).
-> - On an immediate startup error (`< 120s`), auto-shutdown is skipped so you can inspect and fix the typo without restarting EC2.
-> - Pass `AUTO_SHUTDOWN=0` to disable auto-shutdown completely.
+**Important Lambda billing note:** On Lambda Labs, `sudo shutdown -h now` does **not** stop billing (it puts the VM in an "Alert" state). `scripts/run_lambda.sh` instead uses the **Lambda Cloud REST API** (`POST /api/v1/instance-operations/terminate`):
+- At launch, it automatically matches your VM's public IP to find `LAMBDA_INSTANCE_ID` and prints `Auto-terminate: ARMED for Lambda instance '<id>'` so you can verify it's armed.
+- After Stage 6 finishes uploading all W&B Model & Results Artifacts, it flushes disk, waits 60s (`Ctrl+C` in `tmux` cancels), and terminates the instance cleanly.
+- If the script fails within `< 120s` (e.g. a typo), it skips auto-termination so you can fix it without re-renting a VM.
+- Pass `AUTO_TERMINATE=0` to keep the VM running after completion.
 
-**Common variations:**
-
+**Common launch variations:**
 ```bash
-# Variant A: Full 234-run 3-seed grid (no auto-pruning of seeds 1 & 2)
-WORKERS_PER_GPU=4 \
-EXTRA_ARGS="--full-3seed" \
-bash scripts/run_ec2.sh
+# Variant A: Run all 5 seeds on the entire 17-point grid (no threshold focusing)
+WORKERS_PER_GPU=4 EXTRA_ARGS="--full-multiseed" bash scripts/run_lambda.sh
 
-# Variant B: Exact Raventós et al. one-cycle triangle LR schedule (separate exp dir!)
-SESSION_NAME=icl_tri \
-EXP_DIR=experiments/triangle \
-SCHEDULE=one_cycle_triangle \
-WORKERS_PER_GPU=4 \
-bash scripts/run_ec2.sh
+# Variant B: Skip the 10-run Raventós et al. [2] replication check
+WORKERS_PER_GPU=4 EXTRA_ARGS="--no-raventos-check" bash scripts/run_lambda.sh
 
-# Variant C: Auto-backup all results & plots to Amazon S3 when finished
-WORKERS_PER_GPU=4 \
-EXTRA_ARGS="--s3-uri s3://your-bucket-name/cs182-icl-main" \
-bash scripts/run_ec2.sh
+# Variant C: On a 1x A100 (pack 6 workers on the single GPU)
+WORKERS_PER_GPU=6 bash scripts/run_lambda.sh
 
-# Variant D: Run without W&B (local JSONL + plots only)
-WORKERS_PER_GPU=4 EXTRA_ARGS="--no-wandb" bash scripts/run_ec2.sh
+# Variant D: Keep instance alive after finishing (disable auto-terminate)
+AUTO_TERMINATE=0 WORKERS_PER_GPU=4 bash scripts/run_lambda.sh
 ```
 
 ---
 
-## 4. Monitoring, Resuming, and Downloading Results
+## 4. Monitoring, Resuming & Pulling Weights/Plots from W&B
 
 ### Monitor Live Progress
 ```bash
-# Attach to the running tmux session (detach safely anytime with Ctrl+B, then D):
+# Attach to tmux (detach safely anytime with Ctrl+B, then D):
 tmux attach -t icl_opt
 
-# Or tail the master log without attaching:
+# Tail master log without attaching:
 tail -f experiments/main/pipeline_master.log
 
-# Watch live GPU utilization and VRAM across all GPUs:
+# Watch GPU utilization across all GPUs:
 watch -n 2 nvidia-smi
 
 # Count completed training runs so far:
 ls experiments/main/runs/*/summary.json 2>/dev/null | wc -l
-
-# Inspect a specific run's log if anything looks unexpected:
-tail -n 30 experiments/main/runs/<run_id>/train.log
 ```
 
-You can also track every pilot and E1 run live in your Weights & Biases dashboard at **`https://wandb.ai/cs182-proj/icl_regression`** (grouped by `stage1_pilot`, `e1_sgd`, `e1_adam`, `e1_muon`, and `summary`).
+Track live curves and artifacts at **`https://wandb.ai/cs182-proj/icl_regression`** (grouped by `stage1_pilot`, `e1_sgd`, `e1_adam`, `e1_muon`, and `summary`).
 
 ### Resume After Any Interruption
-Every completed training run writes an atomic `summary.json`. If the instance reboots, you hit `Ctrl+C`, or you want to add `--full-3seed` later, **simply re-run the exact same command**:
-```bash
-export WANDB_API_KEY="paste_your_wandb_api_key_here"
-WORKERS_PER_GPU=4 bash scripts/run_ec2.sh
-```
-All previously completed runs are skipped automatically, and the pipeline picks up right where it left off.
+Every completed training run writes an atomic `summary.json`. Re-running `bash scripts/run_lambda.sh` with the same `EXP_DIR` automatically skips completed runs and picks up where it left off (ideal if using a Lambda Persistent Filesystem).
 
-### Downloading Model Weights & Results from W&B Artifacts
+### Downloading Model Weights & Final Results from W&B (After VM Terminates!)
+Every run automatically uploads its weights as a **W&B Model Artifact** (`type="model"`), and Stage 6 uploads all plots and reports as a **Results Artifact** (`type="results"`):
+- **Finite-$M$ E1 runs:** `best_ridge.pt` (EMA weights at transient-ridge peak $t_{\mathrm{crit}}$) + `step_0500000.pt` (and `step_1000000.pt` for $M \ge 2^9$) + `config.json`.
+- **$M = \infty$ E1 runs:** ~20 dense EMA trajectory checkpoints (`step_0000000.pt` … `step_0500000.pt`) + `best_ridge.pt` + `config.json`.
+- **Stage 6 results:** `results-main:latest` containing `report.md`, `thresholds.json`, `tuned_lrs.json`, `ood_results.json`, `diagnostics_results.json`, and all `plots/*.{png,pdf}`.
 
-Every training run automatically checkpoints its weights locally **and** uploads them as a **W&B Model Artifact** (`type="model"`, named `model-<run_id>:latest`):
-
-- **All finite-$M$ E1 runs:** save both the **final weights** (`step_0500000.pt`) and the **best transient-ridge (`t_crit`) weights** (`best_ridge.pt`), plus `config.json` (~1.6 MB per run; pass `--finite-ckpt-every 100000` if you also want periodic snapshots).
-- **All $M = \infty$ E1 runs:** save ~20 dense trajectory checkpoints (`step_0000000.pt` … `step_0500000.pt`) + `best_ridge.pt` + `config.json`.
-- **Stage 1 pilot runs:** save their final weights (`step_0100000.pt`) + `config.json`.
-- **Stage 6 summary run:** uploads a `results-<exp_name>:latest` artifact containing `report.md`, `thresholds.json`, `tuned_lrs.json`, `ood_results.json`, `diagnostics_results.json`, and all `plots/`.
-
-You can download and reload any model checkpoint later on any machine (even after terminating EC2):
-
+Download and reload any model or the full results bundle on your laptop:
 ```python
 import torch, wandb
 from icl_opt.config import ModelConfig
 from icl_opt.model import InContextRegressionGPT2
 
 api = wandb.Api()
-artifact = api.artifact("cs182-proj/icl_regression/model-e1_muon_M_2048_bs256_s0:latest")
-ckpt_dir = artifact.download()
 
-ckpt = torch.load(f"{ckpt_dir}/step_0500000.pt", map_location="cpu", weights_only=False)
+# 1. Download all plots, report.md, thresholds.json, OOD & diagnostic JSONs:
+results_dir = api.artifact("cs182-proj/icl_regression/results-main:latest").download()
+
+# 2. Download and reload any trained model checkpoint:
+ckpt_dir = api.artifact("cs182-proj/icl_regression/model-e1_muon_M_2048_bs256_1000k_s0:latest").download()
+ckpt = torch.load(f"{ckpt_dir}/step_1000000.pt", map_location="cpu", weights_only=False)
 model = InContextRegressionGPT2(ModelConfig(**ckpt["config"]["model"]))
 model.load_state_dict(ckpt["model_state_dict"])
 ```
-
-### Download Results to Your Laptop & Terminate EC2
-Once `pipeline_master.log` finishes Stage 6 (`Generating figures and report`), copy the results back to your local machine:
-
-```bash
-# Run this from your LOCAL machine:
-# 1. Fast pull of plots, report, thresholds, OOD & diagnostics JSONs (~5 MB):
-rsync -avz -e "ssh -i /path/to/your-key.pem" \
-  ubuntu@<EC2_IP>:~/cs182_research/experiments/main/{plots,report.md,thresholds.json,tuned_lrs.json,ood_results.json,diagnostics_results.json,pipeline_master.log} \
-  ./results_main/
-
-# 2. (Optional) Pull full experiment directory including all metrics.jsonl & checkpoints:
-rsync -avz -e "ssh -i /path/to/your-key.pem" \
-  ubuntu@<EC2_IP>:~/cs182_research/experiments/main/ \
-  ./experiments/main/
-```
-
-> **Important:** After verifying your local `results_main/` files (or S3 backup), **Stop or Terminate the EC2 instance** in the AWS Console so you aren't billed while idle!
 
 ---
 
 ## 5. Running Individual Stages or Single Runs
 
-You can re-run any subset of stages cleanly without retraining:
-
 ```bash
 # Re-run ONLY Stage 4 (E2 OOD probes), Stage 5 (mechanistic probes), and Stage 6 (plots + report):
 uv run icl-pipeline --exp-dir experiments/main --stages 4 5 6 --no-wandb
 
-# Re-generate plots and report.md only (takes ~3 seconds):
+# Re-generate plots and report.md only (~3 seconds):
 uv run icl-plot --exp-dir experiments/main
 
 # Run a single standalone training job:
@@ -259,21 +228,21 @@ uv run icl-train \
 
 ## 6. Output Files Produced
 
-Inside `experiments/main/` (or your chosen `--exp-dir`):
+Inside `experiments/main/` (and mirrored in W&B Artifacts):
 
 ```text
 experiments/main/
 ├── pipeline_master.log           # Full console log of all stages
 ├── benchmark_summary.json        # Stage 0 measured steps/s and ETA
 ├── tuned_lrs.json                # Stage 1 selected LR (and Muon aux LR) per optimizer
-├── stage3_plan.json              # Exact focused M grids & step-check Ms used in Stage 3
-├── thresholds.json               # Per-seed & summary M* and M_{1/2} per optimizer
-├── ood_results.json              # E2 OOD metrics across every M=inf checkpoint
+├── stage3_plan.json              # Exact focused M windows & Raventós check plan used in Stage 3
+├── thresholds.json               # Per-seed & summary M* (500K->1M), M_{1/2} (500K & 1M), Raventós check
+├── ood_results.json              # E2 OOD metrics across every M=inf EMA checkpoint
 ├── diagnostics_results.json      # Weight spectra, readout cap, hidden eRank, head asymmetry
 ├── report.md                     # Auto-generated summary tables + seed-spread separation checks
 ├── plots/
-│   ├── fig1_q1_thresholds.{png,pdf}      # Q1: M* crossover, d_rel / M_{1/2}, seed-level spread
-│   ├── fig2_q1_speed_controls.{png,pdf}  # Q1: phase portrait, d_rel vs train loss, min_t Delta_ridge
+│   ├── fig1_q1_thresholds.{png,pdf}      # Q1: M* (500K vs 1M), d_rel / M_{1/2} (500K & 1M), seed spread
+│   ├── fig2_q1_speed_controls.{png,pdf}  # Q1: phase portrait, d_rel vs new-task loss, min_t Delta_ridge
 │   ├── fig3_q2_ood.{png,pdf}             # Q2: query scale, input scale, skewed cov vs ID loss
 │   └── fig4_mechanistic.{png,pdf}        # Bonus: hidden eRank, weight stable rank, head asymmetry
 └── runs/
@@ -282,7 +251,7 @@ experiments/main/
         ├── metrics.jsonl         # Full evaluation trajectory (every eval_every steps)
         ├── summary.json          # Final + transient-ridge metrics (also marks completion)
         ├── train.log             # Per-worker stdout/stderr
-        ├── checkpoints/          # Saved best_ridge.pt + step_*.pt weights (also uploaded to W&B Artifacts)
+        └── checkpoints/          # best_ridge.pt + step_*.pt weights (also in W&B Artifacts)
 ```
 
 ---
@@ -295,21 +264,22 @@ Key options for `uv run icl-pipeline`:
 |---|---|---|
 | `--exp-dir` | `experiments/main` | Output directory for all runs, JSONs, and plots. |
 | `--schedule` | `constant_warmup` | `constant_warmup` (5% warmup, clean trajectories) or `one_cycle_triangle` (Raventós 50% warmup + linear decay). |
-| `--total-steps` | `500000` | Training steps per E1 run. |
-| `--pilot-steps` | `100000` | Training steps per Stage 1 LR-pilot run. |
+| `--base-steps` | `500000` | Base training budget (500K) for $M=\infty$ and $M \in \{2^2 \dots 2^8\}$. |
+| `--long-steps` | `1000000` | Doubled training budget (1M) for $M^*$ grid ($M \in \{2^9 \dots 2^{15}\}$), read at 500K & 1M. |
+| `--pilot-steps` | `500000` | Training steps per Stage 1 LR-pilot run at $M=\infty$. |
 | `--eval-every` | `10000` | Evaluation frequency (steps). |
-| `--seeds` | `0 1 2` | Random seeds (shared across optimizers for weights, task pools, and data streams). |
+| `--seeds` | `0 1 2 3 4` | Five random seeds (seed 0 runs full grid; seeds 1..4 run at $M=\infty$ + threshold windows). |
 | `--optimizers` | `sgd adam muon` | Subset of optimizers to run. |
+| `--no-ema` | `False` | Evaluate raw weights instead of EMA weights (`ema_decay=0.999`). |
 | `--workers-per-gpu` | `4` | Concurrent worker processes packed onto each GPU. |
-| `--full-3seed` | `False` | Run all 3 seeds on all 26 E1 cells (234 runs) instead of auto-focusing seeds 1–2. |
-| `--no-step-check` | `False` | Skip the 1-seed 1M-step batch-vs-step doubling sanity check near $M^*$. |
+| `--full-multiseed` | `False` | Run all seeds on the entire 17-point grid instead of focusing seeds 2–5 around thresholds. |
+| `--no-raventos-check` | `False` | Skip the optional 10-run Raventós et al. [2] replication check (Adam, triangle LR, BS 256/512). |
 | `--finite-ckpt-every` | `0` | Periodic checkpoint interval for finite-$M$ runs (`0` = save `best_ridge.pt` + final only). |
 | `--no-wandb-artifacts` | `False` | Disable uploading model weights & results as W&B Artifacts. |
-| `--no-compile` | `False` | Disable `torch.compile` (useful if debugging or on older GPUs). |
+| `--no-compile` | `False` | Disable `torch.compile`. |
 | `--wandb-project` | `icl_regression` | Weights & Biases project name. |
 | `--wandb-entity` | `cs182-proj` | Weights & Biases entity (team/username). |
 | `--no-wandb` | `False` | Disable W&B completely. |
-| `--s3-uri` | `None` | Optional `s3://bucket/prefix` synced via AWS CLI at the end of Stage 6. |
 | `--stages` | `0 1 2 3 4 5 6` | Subset of stages to execute. |
 
 ---
@@ -322,8 +292,9 @@ uv sync --extra dev --python 3.12
 uv run pytest -v
 ```
 
-### Troubleshooting on EC2
-- **`torch.compile` slow on the first 60 seconds:** Normal — Triton compiles kernels once per worker process and caches them, then training runs fast. If you see a driver/Triton mismatch on an older AMI, pass `EXTRA_ARGS="--no-compile"`.
-- **CUDA OOM when packing many workers:** Lower `WORKERS_PER_GPU=2` or `3`. Each worker uses ~250–400 MB VRAM plus ~500 MB CUDA context overhead (~3–4 GB total for 4 workers/GPU, well under the 24 GB of L4/A10G).
-- **W&B auth errors:** Make sure `export WANDB_API_KEY="..."` is set in the shell *before* running `bash scripts/run_ec2.sh`, or run `uv run wandb login` once interactively. You can also set `WANDB_MODE=offline` to log locally and run `uv run wandb sync` later.
-- **tmux session already exists:** Attach with `tmux attach -t icl_opt`, kill an old finished session with `tmux kill-session -t icl_opt`, or launch under a new name with `SESSION_NAME=icl_opt_2 bash scripts/run_ec2.sh`.
+### Troubleshooting on Lambda Labs
+- **Auto-terminate couldn't auto-detect `LAMBDA_INSTANCE_ID`:** Copy your Instance ID from the Lambda Cloud dashboard and launch with `LAMBDA_INSTANCE_ID=<id> WORKERS_PER_GPU=4 bash scripts/run_lambda.sh`.
+- **`torch.compile` slow on the first ~60 seconds:** Normal—Triton compiles kernels once per worker process and caches them, then runs fast. If you hit a Triton/driver mismatch, pass `EXTRA_ARGS="--no-compile"`.
+- **CUDA OOM or CPU contention with many workers:** On `4× A100`, `WORKERS_PER_GPU=4` (16 workers) is the sweet spot; on `1× A100`, `WORKERS_PER_GPU=6` works well. Lower to `2` or `3` if needed.
+- **W&B auth errors:** Run the 3-second W&B verification snippet in Step 3.3 before launching, or run `uv run wandb login` once interactively.
+- **tmux session already exists:** Attach with `tmux attach -t icl_opt`, kill an old finished session with `tmux kill-session -t icl_opt`, or launch under a new name with `SESSION_NAME=icl_opt_2 bash scripts/run_lambda.sh`.

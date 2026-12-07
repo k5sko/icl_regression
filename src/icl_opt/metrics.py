@@ -1,4 +1,4 @@
-"""Evaluation metrics, relative distance d_rel, and threshold interpolation (M*, M_{1/2})."""
+"""Evaluation metrics, relative distance d_rel, off-line filtering, and threshold interpolation (M*, M_{1/2})."""
 
 from __future__ import annotations
 
@@ -43,21 +43,35 @@ def compute_d_rel(
     return d_rel_mse, d_rel_rmse
 
 
+def is_far_from_both(
+    delta_ridge: float | None,
+    delta_dmmse: float | None,
+    threshold: float = 0.05,
+) -> bool:
+    """Flag runs far from both ridge and dMMSE (so d_rel is not fooled by e.g. zero prediction)."""
+    if delta_ridge is None or delta_dmmse is None:
+        return True
+    if not (math.isfinite(delta_ridge) and math.isfinite(delta_dmmse)):
+        return True
+    return min(delta_ridge, delta_dmmse) > threshold
+
+
 def estimate_m_star(
     m_values: Sequence[int],
-    delta_ridge_bs256: Sequence[float],
-    delta_ridge_bs512: Sequence[float],
+    delta_ridge_low_budget: Sequence[float],
+    delta_ridge_high_budget: Sequence[float],
 ) -> dict[str, float | str | None]:
     """Interpolate Raventós et al.'s crossover M* in log2(M).
 
-    M* is the point where Delta_ridge(new tasks, BS=512) falls below
-    Delta_ridge(new tasks, BS=256), i.e., diff = d512 - d256 crosses from > 0 to <= 0.
+    M* is the point where Delta_ridge(new tasks, higher data budget — 1M steps or BS=512)
+    falls below Delta_ridge(new tasks, lower data budget — 500K steps or BS=256),
+    i.e., diff = d_high - d_low crosses from > 0 (memorizing) to <= 0 (generalizing).
     """
     order = np.argsort(m_values)
     ms = np.asarray(m_values, dtype=np.float64)[order]
     log2_m = np.log2(ms)
-    diff = np.asarray(delta_ridge_bs512, dtype=np.float64)[order] - np.asarray(
-        delta_ridge_bs256, dtype=np.float64
+    diff = np.asarray(delta_ridge_high_budget, dtype=np.float64)[order] - np.asarray(
+        delta_ridge_low_budget, dtype=np.float64
     )[order]
 
     crossings: list[float] = []
@@ -68,10 +82,14 @@ def estimate_m_star(
             crossings.append(float(log2_m[i] + frac * (log2_m[i + 1] - log2_m[i])))
 
     if not crossings:
-        status = "always_below_zero" if np.all(diff <= 0.0) else "no_crossing_found"
+        if len(diff) > 0 and np.all(diff <= 0.0):
+            status = "below_grid_min"
+        elif len(diff) > 0 and np.all(diff > 0.0):
+            status = "above_grid_max"
+        else:
+            status = "no_crossing_found"
         return {"log2_m_star": None, "m_star": None, "status": status}
 
-    # Take the last positive->negative crossing if noisy near the boundary
     log2_val = crossings[-1]
     return {
         "log2_m_star": log2_val,
@@ -84,15 +102,25 @@ def estimate_m_half(
     m_values: Sequence[int],
     d_rel_values: Sequence[float],
     threshold: float = 0.5,
-) -> dict[str, float | str | None]:
-    """Interpolate M_{1/2} in log2(M): first M where end-of-training d_rel falls to 0.5."""
+    far_from_both_flags: Sequence[bool] | None = None,
+) -> dict[str, float | str | int | None]:
+    """Interpolate M_{1/2} in log2(M): first M where d_rel falls to 0.5 as M increases.
+
+    Optionally sets aside runs flagged as far from both ridge and dMMSE (per revised proposal).
+    """
     order = np.argsort(m_values)
     ms = np.asarray(m_values, dtype=np.float64)[order]
     log2_m = np.log2(ms)
     vals = np.asarray(d_rel_values, dtype=np.float64)[order]
+    excluded_count = 0
 
-    # Filter out NaNs (e.g., if Delta_{r,d} was degenerate)
-    valid = ~np.isnan(vals)
+    if far_from_both_flags is not None:
+        flags = np.asarray(far_from_both_flags, dtype=bool)[order]
+        excluded_count = int(flags.sum())
+        valid = (~np.isnan(vals)) & (~flags)
+    else:
+        valid = ~np.isnan(vals)
+
     log2_m = log2_m[valid]
     vals = vals[valid]
 
@@ -104,20 +132,40 @@ def estimate_m_half(
             return {
                 "log2_m_half": log2_val,
                 "m_half": float(2.0**log2_val),
+                "excluded_off_line": excluded_count,
                 "status": "ok",
             }
 
     if len(vals) > 0 and np.all(vals < threshold):
-        status = "always_below_half"
+        status = "below_grid_min"
     elif len(vals) > 0 and np.all(vals > threshold):
-        status = "always_above_half"
+        status = "above_grid_max"
     else:
         status = "no_crossing_found"
-    return {"log2_m_half": None, "m_half": None, "status": status}
+    return {
+        "log2_m_half": None,
+        "m_half": None,
+        "excluded_off_line": excluded_count,
+        "status": status,
+    }
 
 
-def summarize_trajectory(history: list[dict]) -> dict[str, float | int | None]:
-    """Extract end-of-training and speed-invariant transient-ridge summaries from a run."""
+def extract_snapshot_at_step(history: list[dict], target_step: int) -> dict | None:
+    """Find the eval record at target_step (or closest exact match within history)."""
+    if not history:
+        return None
+    exact = [h for h in history if int(h.get("step", -1)) == target_step]
+    if exact:
+        return exact[-1]
+    # Fallback: closest step if within 5% tolerance (e.g., tiny test runs)
+    closest = min(history, key=lambda h: abs(int(h.get("step", -1)) - target_step))
+    if abs(int(closest.get("step", -1)) - target_step) <= max(1, int(0.05 * target_step)):
+        return closest
+    return None
+
+
+def summarize_trajectory(history: list[dict], mid_step: int | None = None) -> dict[str, float | int | None]:
+    """Extract end-of-training, optional mid-point (e.g. 500K on 1M runs), and transient-ridge summaries."""
     if not history:
         return {}
 
@@ -135,10 +183,9 @@ def summarize_trajectory(history: list[dict]) -> dict[str, float | int | None]:
         "final_new_delta_ridge": float(final["new_delta_ridge"]),
         "min_new_delta_ridge": min_new_delta_ridge,
         "t_crit_step": best_step,
-        # Transience rebound: how much new-task Delta_ridge worsened after its minimum
         "transient_rebound": float(final["new_delta_ridge"]) - min_new_delta_ridge,
     }
-    for key in [
+    copy_keys = [
         "seen_loss",
         "seen_delta_ridge",
         "seen_delta_dmmse",
@@ -147,7 +194,20 @@ def summarize_trajectory(history: list[dict]) -> dict[str, float | int | None]:
         "seen_d_rel_rmse",
         "new_delta_dmmse",
         "train_loss",
-    ]:
+    ]
+    for key in copy_keys:
         if key in final:
             out[f"final_{key}"] = final[key]
+
+    # Store exact midpoint snapshot (e.g. step 500K of a 1M-step run) for direct M* & M_{1/2} reading
+    if mid_step is not None and int(final["step"]) >= mid_step:
+        mid = extract_snapshot_at_step(history, mid_step)
+        if mid is not None:
+            out["mid_step"] = int(mid["step"])
+            out["mid_new_loss"] = float(mid["new_loss"])
+            out["mid_new_delta_ridge"] = float(mid["new_delta_ridge"])
+            for key in copy_keys:
+                if key in mid:
+                    out[f"mid_{key}"] = mid[key]
+
     return out

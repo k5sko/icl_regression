@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import time
@@ -148,19 +149,36 @@ def _save_checkpoint(
     step: int,
     cfg: TrainConfig,
     eval_metrics: dict[str, float],
+    ema_model: InContextRegressionGPT2 | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(".pt.tmp")
-    torch.save(
-        {
-            "step": step,
-            "model_state_dict": model.state_dict(),
-            "config": cfg.to_dict(),
-            "eval_metrics": eval_metrics,
-        },
-        tmp_path,
-    )
+    eval_state = ema_model.state_dict() if ema_model is not None else model.state_dict()
+    payload = {
+        "step": step,
+        # Primary state_dict matches the evaluated weights (EMA when use_ema=True)
+        "model_state_dict": eval_state,
+        "uses_ema": ema_model is not None,
+        "config": cfg.to_dict(),
+        "eval_metrics": eval_metrics,
+    }
+    if ema_model is not None:
+        payload["raw_model_state_dict"] = model.state_dict()
+    torch.save(payload, tmp_path)
     tmp_path.replace(path)
+
+
+@torch.no_grad()
+def _update_ema(
+    ema_params: list[torch.Tensor],
+    raw_params: list[torch.Tensor],
+    decay: float,
+    step_num: int,
+) -> None:
+    """Update EMA weights in one fast foreach kernel with early-step warmup ramp."""
+    # Ramp effective decay during early steps so EMA does not lag initialization
+    eff_decay = min(decay, (1.0 + step_num) / (10.0 + step_num))
+    torch._foreach_lerp_(ema_params, raw_params, 1.0 - eff_decay)
 
 
 def run_training(cfg: TrainConfig) -> dict:
@@ -191,6 +209,15 @@ def run_training(cfg: TrainConfig) -> dict:
         torch.cuda.manual_seed_all(10_000 + cfg.seed)
 
     base_model = InContextRegressionGPT2(cfg.model).to(device)
+    ema_model: InContextRegressionGPT2 | None = None
+    ema_params: list[torch.Tensor] = []
+    raw_params: list[torch.Tensor] = list(base_model.parameters())
+    if cfg.optim.use_ema:
+        ema_model = copy.deepcopy(base_model).to(device)
+        for p in ema_model.parameters():
+            p.requires_grad_(False)
+        ema_params = list(ema_model.parameters())
+    eval_model: InContextRegressionGPT2 = ema_model if ema_model is not None else base_model
 
     # Shared task pool across optimizers for the same (seed, M)
     task_pool: torch.Tensor | None = None
@@ -246,22 +273,23 @@ def run_training(cfg: TrainConfig) -> dict:
     t_start = time.perf_counter()
 
     # Step-0 initial evaluation
-    init_eval = evaluate_model(base_model, eval_new, eval_seen, cfg.task.dim)
+    init_eval = evaluate_model(eval_model, eval_new, eval_seen, cfg.task.dim)
     init_record = {"step": 0, "lr_scale": 0.0, "train_loss": init_eval["new_loss"], **init_eval}
     history.append(init_record)
     best_new_delta_ridge = float(init_eval["new_delta_ridge"])
     if 0 in ckpt_steps_set:
-        _save_checkpoint(ckpt_dir / "step_0000000.pt", base_model, 0, cfg, init_eval)
+        _save_checkpoint(ckpt_dir / "step_0000000.pt", base_model, 0, cfg, init_eval, ema_model=ema_model)
     if cfg.save_best_checkpoint:
-        _save_checkpoint(ckpt_dir / "best_ridge.pt", base_model, 0, cfg, init_eval)
+        _save_checkpoint(ckpt_dir / "best_ridge.pt", base_model, 0, cfg, init_eval, ema_model=ema_model)
 
     with metrics_path.open("w", encoding="utf-8") as mf:
         mf.write(json.dumps(init_record) + "\n")
         if wb_run is not None:
             wb_run.log(init_record, step=0)
 
-        running_loss = 0.0
+        running_loss_t = torch.zeros((), device=device, dtype=torch.float32)
         running_count = 0
+        nan_check_every = min(1000, max(1, cfg.eval_every))
         diverged = False
 
         base_model.train()
@@ -286,30 +314,35 @@ def run_training(cfg: TrainConfig) -> dict:
                 torch.nn.utils.clip_grad_norm_(base_model.parameters(), grad_clip)
 
             optimizer.step()
+            step_num = step + 1
+            if ema_model is not None:
+                _update_ema(ema_params, raw_params, cfg.optim.ema_decay, step_num)
 
-            loss_val = float(loss.detach().item())
-            if not (loss_val == loss_val) or loss_val > 1e6:
-                diverged = True
-                break
-
-            running_loss += loss_val
+            # Accumulate on-device to avoid a CPU-GPU sync on every training step
+            running_loss_t.add_(loss.detach())
             running_count += 1
 
-            step_num = step + 1
             need_eval = (
                 (step_num % cfg.eval_every == 0)
                 or (step_num == cfg.total_steps)
                 or (step_num in ckpt_steps_set)
             )
+            if (step_num % nan_check_every == 0) or need_eval:
+                acc_val = float(running_loss_t.item())
+                avg_loss = acc_val / max(running_count, 1)
+                if not (avg_loss == avg_loss) or avg_loss > 1e6:
+                    diverged = True
+                    break
+
             if need_eval:
-                eval_metrics = evaluate_model(base_model, eval_new, eval_seen, cfg.task.dim)
+                eval_metrics = evaluate_model(eval_model, eval_new, eval_seen, cfg.task.dim)
                 elapsed = time.perf_counter() - t_start
                 record = {
                     "step": step_num,
                     "elapsed_sec": elapsed,
                     "steps_per_sec": step_num / max(elapsed, 1e-6),
                     "lr_scale": scale,
-                    "train_loss": running_loss / max(running_count, 1),
+                    "train_loss": avg_loss,
                     **eval_metrics,
                 }
                 history.append(record)
@@ -320,17 +353,18 @@ def run_training(cfg: TrainConfig) -> dict:
 
                 if step_num in ckpt_steps_set:
                     ckpt_path = ckpt_dir / f"step_{step_num:07d}.pt"
-                    _save_checkpoint(ckpt_path, base_model, step_num, cfg, eval_metrics)
+                    _save_checkpoint(ckpt_path, base_model, step_num, cfg, eval_metrics, ema_model=ema_model)
 
                 if cfg.save_best_checkpoint and eval_metrics["new_delta_ridge"] < best_new_delta_ridge:
                     best_new_delta_ridge = float(eval_metrics["new_delta_ridge"])
-                    _save_checkpoint(ckpt_dir / "best_ridge.pt", base_model, step_num, cfg, eval_metrics)
+                    _save_checkpoint(ckpt_dir / "best_ridge.pt", base_model, step_num, cfg, eval_metrics, ema_model=ema_model)
 
-                running_loss = 0.0
+                running_loss_t.zero_()
                 running_count = 0
 
     elapsed_total = time.perf_counter() - t_start
-    traj_summary = summarize_trajectory(history)
+    mid_step = cfg.total_steps // 2 if cfg.total_steps >= 2 else None
+    traj_summary = summarize_trajectory(history, mid_step=mid_step)
     summary = {
         "status": "diverged" if diverged else "completed",
         "run_id": cfg.run_id,
@@ -338,6 +372,8 @@ def run_training(cfg: TrainConfig) -> dict:
         "lr": cfg.optim.lr,
         "aux_lr": cfg.optim.aux_lr,
         "schedule": cfg.optim.schedule,
+        "use_ema": cfg.optim.use_ema,
+        "ema_decay": cfg.optim.ema_decay if cfg.optim.use_ema else None,
         "seed": cfg.seed,
         "num_tasks": cfg.task.num_tasks,
         "task_label": cfg.task.task_label,
@@ -415,6 +451,8 @@ def main() -> None:
     parser.add_argument("--total-steps", type=int, default=500_000)
     parser.add_argument("--eval-every", type=int, default=10_000)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no-ema", action="store_true", help="Evaluate raw weights instead of EMA.")
+    parser.add_argument("--ema-decay", type=float, default=0.999)
     parser.add_argument("--no-checkpoints", action="store_true", help="Disable saving model checkpoints.")
     parser.add_argument("--no-wandb-artifacts", action="store_true", help="Disable uploading checkpoints to W&B.")
     parser.add_argument("--no-compile", action="store_true")
@@ -436,6 +474,8 @@ def main() -> None:
             aux_lr=args.aux_lr,
             momentum=0.95 if args.optimizer == "muon" else 0.9,
             schedule=args.schedule,
+            use_ema=not args.no_ema,
+            ema_decay=args.ema_decay,
         ),
         batch_size=args.batch_size,
         total_steps=args.total_steps,

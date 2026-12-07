@@ -1,6 +1,8 @@
-"""SGD+momentum, Adam (WD=0), and Muon (Newton-Schulz + auxiliary Adam), plus LR schedules."""
+"""SGD+momentum, Adam (WD=0), and fast batched Muon (Newton-Schulz + fused Aux Adam), plus LR schedules."""
 
 from __future__ import annotations
+
+from collections import defaultdict
 
 import torch
 from torch.optim import Optimizer
@@ -17,33 +19,47 @@ def zeropower_via_newtonschulz5(grad: torch.Tensor, steps: int = 5) -> torch.Ten
     """
     if grad.ndim != 2:
         raise ValueError(f"Expected 2D matrix for Newton-Schulz, got shape {tuple(grad.shape)}")
+    return zeropower_via_newtonschulz5_batched(grad.unsqueeze(0), steps=steps).squeeze(0)
+
+
+def zeropower_via_newtonschulz5_batched(grads: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Batched quintic Newton-Schulz over a stack of same-shape 2D matrices (N, rows, cols).
+
+    Mathematically identical to calling zeropower_via_newtonschulz5 independently on each
+    matrix, while collapsing 24 per-matrix Python loops into 3 batched CUDA bmm calls.
+    """
+    if grads.ndim != 3:
+        raise ValueError(f"Expected 3D tensor (N, rows, cols), got shape {tuple(grads.shape)}")
 
     a, b, c = 3.4445, -4.7750, 2.0315
-    use_bf16 = grad.is_cuda and torch.cuda.is_bf16_supported()
-    x = grad.to(torch.bfloat16 if use_bf16 else torch.float32)
+    use_bf16 = grads.is_cuda and torch.cuda.is_bf16_supported()
+    x = grads.to(torch.bfloat16 if use_bf16 else torch.float32)
 
-    transposed = x.size(0) > x.size(1)
+    transposed = x.size(1) > x.size(2)
     if transposed:
-        x = x.T
+        x = x.transpose(1, 2)
 
-    x = x / (x.norm() + 1e-7)
+    # Independent Frobenius normalization per matrix in the batch
+    norms = x.flatten(1).norm(dim=1).view(-1, 1, 1) + 1e-7
+    x = x / norms
+
     for _ in range(steps):
-        a_mat = x @ x.T
-        b_mat = b * a_mat + c * (a_mat @ a_mat)
-        x = a * x + b_mat @ x
+        a_mat = torch.bmm(x, x.transpose(1, 2))
+        b_mat = b * a_mat + c * torch.bmm(a_mat, a_mat)
+        x = a * x + torch.bmm(b_mat, x)
 
     if transposed:
-        x = x.T
-    return x.to(grad.dtype)
+        x = x.transpose(1, 2)
+    return x.to(grads.dtype)
 
 
 class MuonWithAuxAdam(Optimizer):
-    """Hybrid optimizer: Muon on 2D hidden matrices, standard Adam on all other params.
+    """High-throughput hybrid optimizer: shape-batched Muon on 2D hidden matrices + fused Adam elsewhere.
 
     Matches Jordan (2024) / Wen et al. (2026) / Liu et al. (2026):
-      - Muon group: Nesterov momentum -> 5-step Newton-Schulz orthogonalization ->
+      - Muon group: Nesterov momentum -> 5-step batched Newton-Schulz orthogonalization ->
         aspect-ratio RMS scaling max(1, d_out / d_in)^0.5.
-      - Aux group: bias-corrected Adam with independently configurable learning rate.
+      - Aux group: delegated to PyTorch's native fused/foreach Adam with independent LR.
       - Weight decay defaults to 0.0 (matching Raventós et al. baseline).
     """
 
@@ -83,6 +99,28 @@ class MuonWithAuxAdam(Optimizer):
         ]
         super().__init__(param_groups, defaults={})
 
+        # Bucket 2D Muon parameters by (rows, cols) for batched Newton-Schulz
+        buckets: dict[tuple[int, int], list[torch.nn.Parameter]] = defaultdict(list)
+        for p in muon_params:
+            if p.ndim != 2:
+                raise ValueError(f"Muon requires 2D parameters, got shape {tuple(p.shape)}")
+            buckets[(p.size(0), p.size(1))].append(p)
+        self._shape_buckets: list[tuple[tuple[int, int], list[torch.nn.Parameter]]] = list(buckets.items())
+        self._bucket_bufs: dict[tuple[int, int], torch.Tensor] = {}
+
+        # Native fused/foreach Adam for all non-matrix parameters
+        self._aux_adam: torch.optim.Adam | None = None
+        if aux_params:
+            use_fused = all(p.is_cuda for p in aux_params)
+            self._aux_adam = torch.optim.Adam(
+                aux_params,
+                lr=aux_lr,
+                betas=adam_betas,
+                eps=adam_eps,
+                weight_decay=weight_decay,
+                fused=use_fused,
+            )
+
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = None
@@ -90,89 +128,82 @@ class MuonWithAuxAdam(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        for group in self.param_groups:
-            lr = group["lr"]
-            wd = group["weight_decay"]
+        muon_group = self.param_groups[0]
+        aux_group = self.param_groups[1]
 
-            if group["use_muon"]:
-                beta = group["momentum"]
-                nesterov = group["nesterov"]
-                ns_steps = group["ns_steps"]
-                aspect_scale = group["aspect_scale"]
+        # 1. Batched Muon updates per 2D matrix shape
+        lr = float(muon_group["lr"])
+        wd = float(muon_group["weight_decay"])
+        beta = float(muon_group["momentum"])
+        nesterov = bool(muon_group["nesterov"])
+        ns_steps = int(muon_group["ns_steps"])
+        aspect_scale = bool(muon_group["aspect_scale"])
 
-                for p in group["params"]:
-                    if p.grad is None:
-                        continue
-                    g = p.grad
-                    state = self.state[p]
-                    if "momentum_buffer" not in state:
-                        state["momentum_buffer"] = torch.zeros_like(g)
-                    buf = state["momentum_buffer"]
-                    buf.lerp_(g, 1.0 - beta)
-                    update = g.lerp(buf, beta) if nesterov else buf
-                    update = zeropower_via_newtonschulz5(update, steps=ns_steps)
-                    if aspect_scale:
-                        scale = max(1.0, p.size(0) / p.size(1)) ** 0.5
-                        update = update * scale
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(update, alpha=-lr)
+        for shape, plist in self._shape_buckets:
+            active_params = [p for p in plist if p.grad is not None]
+            if not active_params:
+                continue
+            g_stack = torch.stack([p.grad for p in active_params], dim=0)  # (N, r, c)
+
+            # Fast path when all params in bucket have grads (standard training)
+            if len(active_params) == len(plist):
+                buf = self._bucket_bufs.get(shape)
+                if buf is None or buf.device != g_stack.device or buf.dtype != g_stack.dtype:
+                    buf = torch.zeros_like(g_stack)
+                    self._bucket_bufs[shape] = buf
+                buf.lerp_(g_stack, 1.0 - beta)
+                upd = g_stack.lerp(buf, beta) if nesterov else buf
             else:
-                beta1, beta2 = group["betas"]
-                eps = group["eps"]
+                upd = g_stack
 
-                for p in group["params"]:
-                    if p.grad is None:
-                        continue
-                    g = p.grad
-                    state = self.state[p]
-                    if "step" not in state:
-                        state["step"] = 0
-                        state["exp_avg"] = torch.zeros_like(g)
-                        state["exp_avg_sq"] = torch.zeros_like(g)
-                    state["step"] += 1
-                    step_t = state["step"]
-                    m = state["exp_avg"]
-                    v = state["exp_avg_sq"]
+            upd = zeropower_via_newtonschulz5_batched(upd, steps=ns_steps)
+            if aspect_scale:
+                scale = max(1.0, shape[0] / shape[1]) ** 0.5
+                if scale != 1.0:
+                    upd = upd * scale
 
-                    m.lerp_(g, 1.0 - beta1)
-                    v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+            if wd != 0.0:
+                torch._foreach_mul_(active_params, 1.0 - lr * wd)
+            torch._foreach_add_(active_params, list(upd.unbind(0)), alpha=-lr)
 
-                    bc1 = 1.0 - beta1**step_t
-                    bc2 = 1.0 - beta2**step_t
-                    denom = (v / bc2).sqrt().add_(eps)
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.addcdiv_(m / bc1, denom, value=-lr)
+        # 2. Fused / foreach Adam update for all non-hidden-matrix parameters
+        if self._aux_adam is not None:
+            self._aux_adam.param_groups[0]["lr"] = float(aux_group["lr"])
+            self._aux_adam.step()
 
         return loss
 
 
 def build_optimizer(model: InContextRegressionGPT2, cfg: OptimizerConfig) -> Optimizer:
-    """Instantiate SGD+momentum, Adam, or MuonWithAuxAdam with weight_decay=0."""
+    """Instantiate SGD+momentum, fused Adam, or batched MuonWithAuxAdam with weight_decay=0."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    all_cuda = bool(params) and all(p.is_cuda for p in params)
+
     if cfg.name == "sgd":
         return torch.optim.SGD(
-            model.parameters(),
+            params,
             lr=cfg.lr,
             momentum=cfg.momentum,
             nesterov=cfg.nesterov,
             weight_decay=cfg.weight_decay,
+            foreach=True,
         )
 
     if cfg.name == "adam":
         return torch.optim.Adam(
-            model.parameters(),
+            params,
             lr=cfg.lr,
             betas=(cfg.adam_beta1, cfg.adam_beta2),
             eps=cfg.adam_eps,
             weight_decay=cfg.weight_decay,
+            fused=all_cuda,
         )
 
     if cfg.name == "muon":
         muon_named = model.hidden_matrix_parameters()
         muon_ids = {id(p) for _, p in muon_named}
         muon_params = [p for _, p in muon_named]
-        aux_params = [p for p in model.parameters() if p.requires_grad and id(p) not in muon_ids]
+        aux_params = [p for p in params if id(p) not in muon_ids]
         aux_lr = cfg.aux_lr if cfg.aux_lr is not None else 1e-3
         muon_mom = cfg.momentum if cfg.momentum != 0.9 else 0.95
         return MuonWithAuxAdam(
@@ -198,7 +229,11 @@ def lr_multiplier(step: int, total_steps: int, cfg: OptimizerConfig) -> float:
         return 1.0
 
     if cfg.schedule == "constant_warmup":
-        warmup_steps = max(1, int(round(cfg.warmup_frac * total_steps)))
+        warmup_steps = (
+            max(1, int(cfg.warmup_steps))
+            if cfg.warmup_steps is not None
+            else max(1, int(round(cfg.warmup_frac * total_steps)))
+        )
         if step < warmup_steps:
             return float(step + 1) / float(warmup_steps)
         return 1.0

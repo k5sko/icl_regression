@@ -1,13 +1,16 @@
-"""Fully automated, resumable, multi-GPU end-to-end experiment pipeline.
+"""Fully automated, resumable, multi-GPU pipeline matching the revised CS 182 proposal.
 
 Stages:
-  0 (benchmark):     Quick GPU throughput & ETA benchmark.
-  1 (pilot):         Per-optimizer LR tuning at M=inf, BS=256 (incl. Muon aux Adam LR coordinate sweep).
-  2 (grid_seed0):    Seed-0 full E1 grid (M in 2^2..2^15 at BS=256, 2^9..2^15 at BS=512, M=inf).
-  3 (grid_multiseed):Auto-focused (or full) seeds 1..2 + 1-seed step-doubling check near M*.
-  4 (eval_ood):      E2 OOD probes on all M=inf checkpoints across training.
-  5 (diagnostics):   Mechanistic probes (weight spectra, hidden eRank, head asymmetry).
-  6 (plot):          Generate NeurIPS-style figures, thresholds.json, report.md, optional S3/W&B upload.
+  0 (benchmark):      Quick GPU throughput & ETA benchmark.
+  1 (pilot):          LR tuning at M=inf, BS=256 (Adam & SGD, then Muon reusing Adam's LR for aux params).
+                      SGD stays in the comparison either way; flagged if Delta_ridge >= 0.03.
+  2 (grid_seed0):     Seed-0 full grid (M in 2^2..2^8 & M=inf @ 500K; M in 2^9..2^15 @ 1M read at 500K & 1M).
+                      Checks threshold bracketing and extends bracket if needed.
+  3 (grid_multiseed): Seeds 2..5 (0-indexed 1..4) at M=inf and around each optimizer's M* and M_{1/2} windows,
+                      plus optional 10-run Raventós et al. [2] replication check (Adam, triangle LR, BS 256/512).
+  4 (eval_ood):       E2 OOD probes (squared gap to ridge / ridge mean squared prediction) on M=inf checkpoints.
+  5 (diagnostics):    Mechanistic probes (weight spectra, readout cap, hidden eRank, head asymmetry).
+  6 (plot):           Generate NeurIPS-style figures, thresholds.json, report.md, and W&B Results Artifact.
 """
 
 from __future__ import annotations
@@ -35,11 +38,13 @@ from icl_opt.config import (
     TaskConfig,
     TrainConfig,
     default_full_m_grid,
+    default_m_half_only_grid,
     default_m_star_grid,
+    default_raventos_check_grid,
 )
 from icl_opt.diagnostics import evaluate_checkpoints_diagnostics
 from icl_opt.eval_ood import evaluate_runs_ood
-from icl_opt.metrics import estimate_m_half, estimate_m_star
+from icl_opt.metrics import estimate_m_half, estimate_m_star, is_far_from_both
 from icl_opt.plotting import generate_all_outputs, load_all_summaries
 
 
@@ -51,7 +56,6 @@ def make_ood_checkpoint_steps(total_steps: int) -> list[int]:
     lin_pts = np.linspace(0, total_steps, num=11)
     steps = {0, total_steps}
     for v in np.concatenate([log_pts, lin_pts]):
-        # Snap to nearest 1000 steps for cleanliness
         s = int(round(float(v) / 1000.0) * 1000)
         if 0 <= s <= total_steps:
             steps.add(s)
@@ -93,7 +97,6 @@ def _run_one_job(cfg: TrainConfig, job_dir: Path, gpu_idx: int | None) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_idx)
     env.setdefault("OMP_NUM_THREADS", "2")
     env.setdefault("MKL_NUM_THREADS", "2")
-    # Ensure src/ is importable if running without editable install
     src_root = str(Path(__file__).resolve().parents[1])
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{src_root}:{existing_pp}" if existing_pp else src_root
@@ -121,7 +124,7 @@ def run_jobs_parallel(
     workers_per_gpu: int,
     stage_name: str,
 ) -> list[dict]:
-    """Execute a list of TrainConfigs across all GPUs with worker packing."""
+    """Execute a list of TrainConfigs across all GPUs with longest-job-first scheduling."""
     if not jobs:
         return []
 
@@ -144,8 +147,13 @@ def run_jobs_parallel(
         finally:
             slot_queue.put((gpu_idx, slot_id))
 
+    ordered_jobs = sorted(
+        jobs,
+        key=lambda j: (-j.total_steps, -j.batch_size, 0 if j.optim.name == "muon" else 1),
+    )
+
     with ThreadPoolExecutor(max_workers=len(slots)) as pool:
-        future_map = {pool.submit(_wrapped, job): job for job in jobs}
+        future_map = {pool.submit(_wrapped, job): job for job in ordered_jobs}
         for fut in as_completed(future_map):
             res = fut.result()
             results.append(res)
@@ -162,18 +170,31 @@ def run_jobs_parallel(
     return results
 
 
+def _fixed_warmup_steps(pcfg: PipelineConfig) -> int:
+    """Shared warmup length so 500K and 1M runs share identical early trajectories."""
+    return max(1, int(round(0.05 * pcfg.base_steps)))
+
+
 def stage0_benchmark(pcfg: PipelineConfig, exp_dir: Path) -> dict:
-    """Measure real steps/sec on this machine for Adam, Muon, SGD and print 24h sizing ETA."""
+    """Measure real steps/sec on this machine for SGD, Adam, Muon at BS=256 and print ETA."""
     bench_steps = 300
     jobs = [
         TrainConfig(
-            run_id=f"bench_{opt}_bs{bs}",
+            run_id=f"bench_{opt}_bs256",
             output_dir=str(exp_dir / "benchmark"),
             seed=0,
             task=TaskConfig(num_tasks=None),
             model=ModelConfig(),
-            optim=OptimizerConfig(name=opt, lr=1e-3, aux_lr=1e-3, schedule=pcfg.schedule),
-            batch_size=bs,
+            optim=OptimizerConfig(
+                name=opt,
+                lr=1e-3,
+                aux_lr=1e-3 if opt == "muon" else None,
+                schedule=pcfg.schedule,
+                warmup_steps=15,
+                use_ema=pcfg.use_ema,
+                ema_decay=pcfg.ema_decay,
+            ),
+            batch_size=256,
             total_steps=bench_steps,
             eval_every=bench_steps,
             eval_batches=2,
@@ -185,19 +206,23 @@ def stage0_benchmark(pcfg: PipelineConfig, exp_dir: Path) -> dict:
             resume=False,
         )
         for opt in pcfg.optimizers
-        for bs in (256, 512)
     ]
     res = run_jobs_parallel(jobs, exp_dir, workers_per_gpu=pcfg.workers_per_gpu, stage_name="stage0_benchmark")
     n_slots = len(detect_worker_slots(pcfg.workers_per_gpu))
-    # Estimate total full-run hours assuming ~160 focused 500K-step runs (or 234 full)
     mean_sps = float(np.mean([r.get("steps_per_sec", 0.0) for r in res if r.get("steps_per_sec", 0.0) > 0]))
-    est_runs = 234 if pcfg.full_3seed else 155
-    est_hours = (est_runs * pcfg.total_steps) / max(mean_sps * n_slots * 3600.0, 1e-6)
+    # Revised proposal workload: ~16 pilot + 51 seed-0 + ~95 seeds 1..4 focused + 10 Raventos check ~= 130M steps
+    est_total_steps = (
+        16 * pcfg.pilot_steps
+        + (3 * 8 * pcfg.base_steps + 3 * 9 * pcfg.long_steps)
+        + (len(pcfg.seeds) - 1) * (3 * (1 + 4) * pcfg.base_steps + 3 * 5 * pcfg.long_steps)
+        + (10 * pcfg.base_steps if pcfg.run_raventos_check else 0)
+    )
+    est_hours = est_total_steps / max(mean_sps * n_slots * 3600.0, 1e-6)
     summary = {
         "n_gpus": torch.cuda.device_count() if torch.cuda.is_available() else 0,
         "worker_slots": n_slots,
         "mean_steps_per_sec_per_worker": mean_sps,
-        "estimated_runs": est_runs,
+        "estimated_total_steps": est_total_steps,
         "estimated_total_hours": est_hours,
         "per_run": res,
     }
@@ -205,47 +230,63 @@ def stage0_benchmark(pcfg: PipelineConfig, exp_dir: Path) -> dict:
         json.dump(summary, f, indent=2)
     print(
         f"[Benchmark] {n_slots} slots @ {mean_sps:.1f} steps/s each -> "
-        f"~{est_hours:.1f}h estimated for {est_runs} runs of {pcfg.total_steps} steps.",
+        f"~{est_hours:.1f}h estimated for ~{est_total_steps / 1e6:.1f}M total steps.",
         flush=True,
     )
     return summary
 
 
+def _pick_best_pilot(records: list[dict]) -> dict | None:
+    valid = [
+        r
+        for r in records
+        if r.get("status") == "completed"
+        and r.get("final_new_delta_ridge") is not None
+        and math.isfinite(float(r["final_new_delta_ridge"]))
+    ]
+    if not valid:
+        return None
+    return min(valid, key=lambda r: float(r["final_new_delta_ridge"]))
+
+
 def stage1_lr_pilot(pcfg: PipelineConfig, exp_dir: Path) -> dict:
-    """Coordinate-search LR tuning at M=inf, BS=256 for each optimizer."""
+    """Tune LR once at M=inf, BS=256. Muon reuses Adam's tuned LR for Adam-handled params.
+
+    Per revised proposal:
+      - SGD stays in the comparison either way; if pilot Delta_ridge >= 0.03, its thresholds
+        are flagged as reflecting unfinished training.
+    """
     tuned_path = exp_dir / "tuned_lrs.json"
     runs_dir = str(exp_dir / "runs")
+    warmup = _fixed_warmup_steps(pcfg)
 
-    # Pass 1: sweep primary LR for SGD, Adam, and Muon (with default aux_lr=1e-3)
-    jobs: list[TrainConfig] = []
-    for opt in pcfg.optimizers:
-        lr_grid = (
-            pcfg.sgd_lr_grid
-            if opt == "sgd"
-            else pcfg.adam_lr_grid
-            if opt == "adam"
-            else pcfg.muon_lr_grid
-        )
+    # Pass 1: Adam and SGD (so Adam's tuned LR is known before launching Muon!)
+    pass1_opts = [o for o in pcfg.optimizers if o != "muon"]
+    pass1_jobs: list[TrainConfig] = []
+    for opt in pass1_opts:
+        lr_grid = pcfg.sgd_lr_grid if opt == "sgd" else pcfg.adam_lr_grid
         for lr in lr_grid:
-            aux_lr = 1e-3 if opt == "muon" else None
             lr_tag = f"{lr:.0e}".replace("+", "")
-            jobs.append(
+            pass1_jobs.append(
                 TrainConfig(
-                    run_id=f"pilot_{opt}_lr{lr_tag}" + ("_aux1e-03" if opt == "muon" else ""),
+                    run_id=f"pilot_{opt}_lr{lr_tag}",
                     output_dir=runs_dir,
-                    seed=0,
+                    seed=pcfg.seeds[0],
                     task=TaskConfig(num_tasks=None),
                     model=ModelConfig(),
                     optim=OptimizerConfig(
                         name=opt,
                         lr=lr,
-                        aux_lr=aux_lr,
-                        momentum=0.95 if opt == "muon" else 0.9,
+                        aux_lr=None,
+                        momentum=0.9,
                         schedule=pcfg.schedule,
+                        warmup_steps=warmup,
+                        use_ema=pcfg.use_ema,
+                        ema_decay=pcfg.ema_decay,
                     ),
                     batch_size=256,
                     total_steps=pcfg.pilot_steps,
-                    eval_every=max(1, pcfg.pilot_steps // 10),
+                    eval_every=max(1, min(pcfg.eval_every, pcfg.pilot_steps // 5)),
                     eval_batches=pcfg.eval_batches,
                     save_checkpoints=True,
                     save_best_checkpoint=False,
@@ -258,59 +299,59 @@ def stage1_lr_pilot(pcfg: PipelineConfig, exp_dir: Path) -> dict:
                 )
             )
 
-    pass1_res = run_jobs_parallel(jobs, exp_dir, pcfg.workers_per_gpu, stage_name="stage1_pilot_pass1")
-
-    def _pick_best(records: list[dict]) -> dict | None:
-        valid = [
-            r
-            for r in records
-            if r.get("status") == "completed"
-            and r.get("final_new_delta_ridge") is not None
-            and math.isfinite(float(r["final_new_delta_ridge"]))
-        ]
-        if not valid:
-            return None
-        return min(valid, key=lambda r: float(r["final_new_delta_ridge"]))
+    pass1_res = run_jobs_parallel(pass1_jobs, exp_dir, pcfg.workers_per_gpu, stage_name="stage1_pilot_adam_sgd")
 
     tuned: dict[str, dict] = {}
-    for opt in pcfg.optimizers:
-        opt_recs = [r for r in pass1_res if r.get("optimizer") == opt]
-        best = _pick_best(opt_recs)
+    for opt in pass1_opts:
+        best = _pick_best_pilot([r for r in pass1_res if r.get("optimizer") == opt])
         if best is None:
             tuned[opt] = {"active": False, "reason": "all_pilot_runs_failed_or_diverged"}
             continue
+        dr = float(best["final_new_delta_ridge"])
+        flagged = dr >= pcfg.ridge_level_threshold
         tuned[opt] = {
             "active": True,
             "lr": float(best["lr"]),
-            "aux_lr": best.get("aux_lr"),
-            "pilot_delta_ridge": float(best["final_new_delta_ridge"]),
+            "aux_lr": None,
+            "pilot_delta_ridge": dr,
+            "reached_ridge_level": not flagged,
+            "threshold_flagged": flagged,
             "pilot_run_id": best["run_id"],
         }
+        if flagged:
+            print(
+                f"[Stage 1] NOTE: {opt} kept in comparison with flagged thresholds "
+                f"(pilot Delta_ridge={dr:.4f} >= {pcfg.ridge_level_threshold}).",
+                flush=True,
+            )
 
-    # Pass 2 for Muon: coordinate sweep over aux_lr at the best Muon matrix LR (Wen et al., 2026)
-    if "muon" in tuned and tuned["muon"].get("active"):
-        best_muon_lr = tuned["muon"]["lr"]
-        lr_tag = f"{best_muon_lr:.0e}".replace("+", "")
-        aux_jobs: list[TrainConfig] = []
-        for aux_lr in pcfg.muon_aux_lr_grid:
-            aux_tag = f"{aux_lr:.0e}".replace("+", "")
-            aux_jobs.append(
+    # Pass 2: Muon reuses Adam's tuned LR for its Adam-handled parameters (per revised proposal)
+    if "muon" in pcfg.optimizers:
+        adam_lr = float(tuned["adam"]["lr"]) if ("adam" in tuned and tuned["adam"].get("active")) else 1e-3
+        aux_tag = f"{adam_lr:.0e}".replace("+", "")
+        muon_jobs: list[TrainConfig] = []
+        for lr in pcfg.muon_lr_grid:
+            lr_tag = f"{lr:.0e}".replace("+", "")
+            muon_jobs.append(
                 TrainConfig(
                     run_id=f"pilot_muon_lr{lr_tag}_aux{aux_tag}",
                     output_dir=runs_dir,
-                    seed=0,
+                    seed=pcfg.seeds[0],
                     task=TaskConfig(num_tasks=None),
                     model=ModelConfig(),
                     optim=OptimizerConfig(
                         name="muon",
-                        lr=best_muon_lr,
-                        aux_lr=aux_lr,
+                        lr=lr,
+                        aux_lr=adam_lr,
                         momentum=0.95,
                         schedule=pcfg.schedule,
+                        warmup_steps=warmup,
+                        use_ema=pcfg.use_ema,
+                        ema_decay=pcfg.ema_decay,
                     ),
                     batch_size=256,
                     total_steps=pcfg.pilot_steps,
-                    eval_every=max(1, pcfg.pilot_steps // 10),
+                    eval_every=max(1, min(pcfg.eval_every, pcfg.pilot_steps // 5)),
                     eval_batches=pcfg.eval_batches,
                     save_checkpoints=True,
                     save_best_checkpoint=False,
@@ -319,29 +360,25 @@ def stage1_lr_pilot(pcfg: PipelineConfig, exp_dir: Path) -> dict:
                     wandb_project=pcfg.wandb_project,
                     wandb_entity=pcfg.wandb_entity,
                     wandb_group="stage1_pilot",
-                    wandb_tags=["pilot", "muon", "aux_sweep", pcfg.schedule],
+                    wandb_tags=["pilot", "muon", pcfg.schedule],
                 )
             )
-        pass2_res = run_jobs_parallel(aux_jobs, exp_dir, pcfg.workers_per_gpu, stage_name="stage1_pilot_muon_aux")
-        best_muon = _pick_best(pass2_res)
-        if best_muon is not None:
-            tuned["muon"].update(
-                {
-                    "aux_lr": float(best_muon["aux_lr"]),
-                    "pilot_delta_ridge": float(best_muon["final_new_delta_ridge"]),
-                    "pilot_run_id": best_muon["run_id"],
-                }
-            )
-
-    # Proposal rule: drop SGD only if it cannot reach ridge-level loss in tuning pilot
-    if "sgd" in tuned and tuned["sgd"].get("active"):
-        if tuned["sgd"]["pilot_delta_ridge"] > pcfg.sgd_ridge_gap_threshold:
-            tuned["sgd"]["active"] = False
-            tuned["sgd"]["reason"] = (
-                f"pilot_delta_ridge={tuned['sgd']['pilot_delta_ridge']:.4f} "
-                f"> threshold={pcfg.sgd_ridge_gap_threshold}"
-            )
-            print(f"[Stage 1] Dropping SGD: {tuned['sgd']['reason']}", flush=True)
+        pass2_res = run_jobs_parallel(muon_jobs, exp_dir, pcfg.workers_per_gpu, stage_name="stage1_pilot_muon")
+        best_muon = _pick_best_pilot(pass2_res)
+        if best_muon is None:
+            tuned["muon"] = {"active": False, "reason": "all_pilot_runs_failed_or_diverged"}
+        else:
+            dr = float(best_muon["final_new_delta_ridge"])
+            flagged = dr >= pcfg.ridge_level_threshold
+            tuned["muon"] = {
+                "active": True,
+                "lr": float(best_muon["lr"]),
+                "aux_lr": adam_lr,
+                "pilot_delta_ridge": dr,
+                "reached_ridge_level": not flagged,
+                "threshold_flagged": flagged,
+                "pilot_run_id": best_muon["run_id"],
+            }
 
     with tuned_path.open("w", encoding="utf-8") as f:
         json.dump(tuned, f, indent=2)
@@ -356,21 +393,35 @@ def _make_e1_job(
     lr: float,
     aux_lr: float | None,
     num_tasks: int | None,
-    batch_size: int,
     seed: int,
-    total_steps: int | None = None,
-    tag_suffix: str = "",
+    total_steps: int,
+    batch_size: int = 256,
+    schedule: ScheduleName | None = None,
+    use_ema: bool | None = None,
+    run_prefix: str = "e1",
+    extra_tags: list[str] | None = None,
 ) -> TrainConfig:
-    steps = total_steps or pcfg.total_steps
+    sched = schedule or pcfg.schedule
+    ema_flag = pcfg.use_ema if use_ema is None else use_ema
     m_label = "inf" if num_tasks is None else str(num_tasks)
-    run_id = f"e1_{opt}_M_{m_label}_bs{batch_size}_s{seed}{tag_suffix}"
+    step_tag = f"{total_steps // 1000}k" if total_steps >= 1000 else f"{total_steps}"
+    run_id = f"{run_prefix}_{opt}_M_{m_label}_bs{batch_size}_{step_tag}_s{seed}"
     is_inf = num_tasks is None
+
     if is_inf:
-        ckpt_steps = make_ood_checkpoint_steps(steps)
-    elif pcfg.finite_ckpt_every > 0:
-        ckpt_steps = sorted(set(range(pcfg.finite_ckpt_every, steps + 1, pcfg.finite_ckpt_every)) | {steps})
+        ckpt_steps = make_ood_checkpoint_steps(total_steps)
     else:
-        ckpt_steps = []
+        ckpt_set = {total_steps}
+        if total_steps >= pcfg.long_steps:
+            ckpt_set.add(pcfg.base_steps)
+        if pcfg.finite_ckpt_every > 0:
+            ckpt_set.update(range(pcfg.finite_ckpt_every, total_steps + 1, pcfg.finite_ckpt_every))
+        ckpt_steps = sorted(ckpt_set)
+
+    tags = [run_prefix, opt, f"M_{m_label}", f"bs{batch_size}", f"steps_{step_tag}", f"seed{seed}", sched]
+    if extra_tags:
+        tags.extend(extra_tags)
+
     return TrainConfig(
         run_id=run_id,
         output_dir=str(exp_dir / "runs"),
@@ -382,10 +433,13 @@ def _make_e1_job(
             lr=lr,
             aux_lr=aux_lr,
             momentum=0.95 if opt == "muon" else 0.9,
-            schedule=pcfg.schedule,
+            schedule=sched,
+            warmup_steps=_fixed_warmup_steps(pcfg) if sched == "constant_warmup" else None,
+            use_ema=ema_flag,
+            ema_decay=pcfg.ema_decay,
         ),
         batch_size=batch_size,
-        total_steps=steps,
+        total_steps=total_steps,
         eval_every=pcfg.eval_every,
         eval_batches=pcfg.eval_batches,
         save_checkpoints=True,
@@ -395,14 +449,14 @@ def _make_e1_job(
         use_compile=pcfg.use_compile,
         wandb_project=pcfg.wandb_project,
         wandb_entity=pcfg.wandb_entity,
-        wandb_group=f"e1_{opt}",
-        wandb_tags=["e1", opt, f"M_{m_label}", f"bs{batch_size}", f"seed{seed}", pcfg.schedule],
+        wandb_group=f"{run_prefix}_{opt}",
+        wandb_tags=tags,
     )
 
 
 def stage2_grid_seed0(pcfg: PipelineConfig, exp_dir: Path, tuned: dict) -> list[dict]:
-    """Run seed 0 across full M_{1/2} + M* grids + M=inf for every active optimizer."""
-    full_m = default_full_m_grid()
+    """Seed 0 runs the entire grid: M in 2^2..2^8 & M=inf @ 500K; M in 2^9..2^15 @ 1M (read at 500K & 1M)."""
+    m_half_only = default_m_half_only_grid()
     m_star_grid = default_m_star_grid()
     seed0 = pcfg.seeds[0]
     jobs: list[TrainConfig] = []
@@ -412,71 +466,129 @@ def stage2_grid_seed0(pcfg: PipelineConfig, exp_dir: Path, tuned: dict) -> list[
             continue
         lr = float(info["lr"])
         aux_lr = info.get("aux_lr")
-        # M = inf baseline at BS=256 (with dense checkpoints for E2)
-        jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, None, 256, seed0))
-        # BS=256 across 2^2..2^15
-        for m in full_m:
-            jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, m, 256, seed0))
-        # BS=512 across M* grid (2^9..2^15)
+        # M = inf baseline at 500K steps (with dense checkpoints for E2)
+        jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, None, seed0, total_steps=pcfg.base_steps))
+        # M_{1/2}-only lower grid (2^2 .. 2^8) at 500K steps
+        for m in m_half_only:
+            jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, m, seed0, total_steps=pcfg.base_steps))
+        # M* grid (2^9 .. 2^15) at 1M steps (provides both 500K and 1M readings from same run!)
         for m in m_star_grid:
-            jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, m, 512, seed0))
+            jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, m, seed0, total_steps=pcfg.long_steps))
 
-    return run_jobs_parallel(jobs, exp_dir, pcfg.workers_per_gpu, stage_name="stage2_grid_seed0")
+    results = run_jobs_parallel(jobs, exp_dir, pcfg.workers_per_gpu, stage_name="stage2_grid_seed0")
+
+    # Auto-check bracketing of M* on seed 0: if any optimizer's M* falls off the edge of 2^9..2^15,
+    # automatically run 1 extra bracket point (2^8 @ 1M or 2^16 @ 1M) on seed 0!
+    summaries = load_all_summaries(exp_dir / "runs")
+    ext_jobs: list[TrainConfig] = []
+    for opt, info in tuned.items():
+        if not info.get("active"):
+            continue
+        long_runs = {
+            int(s["num_tasks"]): s
+            for s in summaries
+            if s["run_id"].startswith("e1_")
+            and s["optimizer"] == opt
+            and int(s["seed"]) == seed0
+            and s.get("num_tasks") is not None
+            and s.get("mid_new_delta_ridge") is not None
+            and int(s["total_steps"]) >= pcfg.long_steps
+        }
+        if len(long_runs) < 2:
+            continue
+        ms = sorted(long_runs)
+        m_star = estimate_m_star(
+            ms,
+            [long_runs[m]["mid_new_delta_ridge"] for m in ms],
+            [long_runs[m]["final_new_delta_ridge"] for m in ms],
+        )
+        if m_star["status"] == "below_grid_min" and ms[0] > 4:
+            extra_m = max(4, ms[0] // 2)
+            print(f"[Stage 2] {opt} M* below {ms[0]}; adding bracket run M={extra_m} @ 1M steps.", flush=True)
+            ext_jobs.append(
+                _make_e1_job(
+                    pcfg, exp_dir, opt, float(info["lr"]), info.get("aux_lr"), extra_m, seed0, pcfg.long_steps
+                )
+            )
+        elif m_star["status"] == "above_grid_max":
+            extra_m = ms[-1] * 2
+            print(f"[Stage 2] {opt} M* above {ms[-1]}; adding bracket run M={extra_m} @ 1M steps.", flush=True)
+            ext_jobs.append(
+                _make_e1_job(
+                    pcfg, exp_dir, opt, float(info["lr"]), info.get("aux_lr"), extra_m, seed0, pcfg.long_steps
+                )
+            )
+
+    if ext_jobs:
+        results.extend(run_jobs_parallel(ext_jobs, exp_dir, pcfg.workers_per_gpu, stage_name="stage2_bracket_ext"))
+    return results
 
 
-def _select_focused_m_sets(
+def _select_seed0_threshold_windows(
     summaries: list[dict],
     opt: str,
     seed0: int,
-    focus_radius: int,
-) -> tuple[list[int], list[int], list[int]]:
-    """Select focused M subsets for seeds 1..2 based on seed-0 detected M* and M_{1/2}."""
-    full_m = default_full_m_grid()
-    m_star_grid = default_m_star_grid()
-
-    d256 = {
-        int(s["num_tasks"]): s
+    pcfg: PipelineConfig,
+) -> tuple[list[int], list[int], dict]:
+    """Select (short_500k_ms, long_1m_ms) around each optimizer's seed-0 M* and M_{1/2}."""
+    e1_seed0 = [
+        s
         for s in summaries
-        if s["optimizer"] == opt
+        if s["run_id"].startswith("e1_")
+        and s["optimizer"] == opt
         and int(s["seed"]) == seed0
-        and int(s["batch_size"]) == 256
         and s.get("num_tasks") is not None
-        and not s["run_id"].startswith("pilot_")
-        and "_stepcheck_" not in s["run_id"]
-    }
-    d512 = {
-        int(s["num_tasks"]): s
-        for s in summaries
-        if s["optimizer"] == opt
-        and int(s["seed"]) == seed0
-        and int(s["batch_size"]) == 512
-        and s.get("num_tasks") is not None
-        and not s["run_id"].startswith("pilot_")
-        and "_stepcheck_" not in s["run_id"]
-    }
+    ]
+    # Prefer long (1M) run if both 500K and 1M exist for the same M
+    by_m_long: dict[int, dict] = {}
+    by_m_500k: dict[int, dict] = {}
+    for s in e1_seed0:
+        m = int(s["num_tasks"])
+        if int(s["total_steps"]) >= pcfg.long_steps and s.get("mid_new_delta_ridge") is not None:
+            by_m_long[m] = s
+            by_m_500k[m] = {
+                "seen_d_rel": s.get("mid_seen_d_rel"),
+                "seen_delta_ridge": s.get("mid_seen_delta_ridge"),
+                "seen_delta_dmmse": s.get("mid_seen_delta_dmmse"),
+            }
+        elif m not in by_m_500k:
+            by_m_500k[m] = {
+                "seen_d_rel": s.get("final_seen_d_rel"),
+                "seen_delta_ridge": s.get("final_seen_delta_ridge"),
+                "seen_delta_dmmse": s.get("final_seen_delta_dmmse"),
+            }
 
-    common_star = sorted(set(d256) & set(d512))
+    long_ms = sorted(by_m_long)
+    all_ms = sorted(by_m_500k)
     m_star_info = (
         estimate_m_star(
-            common_star,
-            [d256[m]["final_new_delta_ridge"] for m in common_star],
-            [d512[m]["final_new_delta_ridge"] for m in common_star],
+            long_ms,
+            [by_m_long[m]["mid_new_delta_ridge"] for m in long_ms],
+            [by_m_long[m]["final_new_delta_ridge"] for m in long_ms],
         )
-        if len(common_star) >= 2
-        else {"log2_m_star": None}
+        if len(long_ms) >= 2
+        else {"log2_m_star": None, "status": "insufficient_points"}
     )
-
-    all_256 = sorted(d256)
     m_half_info = (
         estimate_m_half(
-            all_256,
-            [d256[m].get("final_seen_d_rel", float("nan")) for m in all_256],
+            all_ms,
+            [float(by_m_500k[m].get("seen_d_rel", float("nan"))) for m in all_ms],
+            far_from_both_flags=[
+                is_far_from_both(
+                    by_m_500k[m].get("seen_delta_ridge"),
+                    by_m_500k[m].get("seen_delta_dmmse"),
+                    threshold=pcfg.off_line_threshold,
+                )
+                for m in all_ms
+            ],
         )
-        if len(all_256) >= 2
-        else {"log2_m_half": None}
+        if len(all_ms) >= 2
+        else {"log2_m_half": None, "status": "insufficient_points"}
     )
 
     def _window(grid: list[int], target_log2: float | None, radius: int) -> list[int]:
+        if not grid:
+            return []
         if target_log2 is None:
             return grid
         center_idx = int(np.argmin([abs(math.log2(m) - target_log2) for m in grid]))
@@ -484,28 +596,26 @@ def _select_focused_m_sets(
         hi = min(len(grid), center_idx + radius + 1)
         return grid[lo:hi]
 
-    # Anchors keep curve endpoints clean even in focused mode
-    mid_idx = min(4, len(full_m) - 1)
-    anchors_256 = {full_m[0], full_m[mid_idx], m_star_grid[0], m_star_grid[-1]}
-    star_window = _window(m_star_grid, m_star_info.get("log2_m_star"), focus_radius)
-    half_window = _window(full_m, m_half_info.get("log2_m_half"), focus_radius)
+    long_window = set(_window(long_ms, m_star_info.get("log2_m_star"), pcfg.focus_radius))
+    half_window = set(_window(all_ms, m_half_info.get("log2_m_half"), pcfg.focus_radius))
 
-    bs512_ms = sorted(set(star_window) | {m_star_grid[0], m_star_grid[-1]})
-    bs256_ms = sorted(anchors_256 | set(half_window) | set(bs512_ms))
-    stepcheck_ms = _window(m_star_grid, m_star_info.get("log2_m_star"), 1)
-    return bs256_ms, bs512_ms, stepcheck_ms
+    # Any M in half_window that is already in long_window runs to 1M (gives 500K + 1M in one run!)
+    short_500k_ms = sorted(half_window - long_window)
+    long_1m_ms = sorted(long_window)
+    diag = {"seed0_m_star": m_star_info, "seed0_m_half_500k": m_half_info}
+    return short_500k_ms, long_1m_ms, diag
 
 
 def stage3_grid_multiseed(pcfg: PipelineConfig, exp_dir: Path, tuned: dict) -> list[dict]:
-    """Run remaining seeds (focused or full) plus 1-seed step-doubling check near M*."""
+    """Run seeds 2..5 (0-indexed 1..4) at M=inf + threshold windows, plus optional Raventós check."""
     seed0 = pcfg.seeds[0]
     extra_seeds = pcfg.seeds[1:]
     summaries = load_all_summaries(exp_dir / "runs")
-    full_m = default_full_m_grid()
+    m_half_only = default_m_half_only_grid()
     m_star_grid = default_m_star_grid()
 
     jobs: list[TrainConfig] = []
-    focus_plan: dict[str, dict] = {}
+    stage3_plan: dict[str, dict] = {}
 
     for opt, info in tuned.items():
         if not info.get("active"):
@@ -513,48 +623,51 @@ def stage3_grid_multiseed(pcfg: PipelineConfig, exp_dir: Path, tuned: dict) -> l
         lr = float(info["lr"])
         aux_lr = info.get("aux_lr")
 
-        if pcfg.full_3seed:
-            bs256_ms = full_m
-            bs512_ms = m_star_grid
-            _, _, stepcheck_ms = _select_focused_m_sets(summaries, opt, seed0, pcfg.focus_radius)
+        if pcfg.full_multiseed:
+            short_ms = m_half_only
+            long_ms = m_star_grid
+            diag = {"mode": "full_multiseed"}
         else:
-            bs256_ms, bs512_ms, stepcheck_ms = _select_focused_m_sets(
-                summaries, opt, seed0, pcfg.focus_radius
-            )
+            short_ms, long_ms, diag = _select_seed0_threshold_windows(summaries, opt, seed0, pcfg)
 
-        focus_plan[opt] = {
-            "bs256_ms": bs256_ms,
-            "bs512_ms": bs512_ms,
-            "stepcheck_ms": stepcheck_ms,
-        }
+        stage3_plan[opt] = {"short_500k_ms": short_ms, "long_1m_ms": long_ms, **diag}
 
         for seed in extra_seeds:
-            jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, None, 256, seed))
-            for m in bs256_ms:
-                jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, m, 256, seed))
-            for m in bs512_ms:
-                jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, m, 512, seed))
+            # Always run M=inf at 500K with dense checkpoints for E2 OOD
+            jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, None, seed, total_steps=pcfg.base_steps))
+            for m in short_ms:
+                jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, m, seed, total_steps=pcfg.base_steps))
+            for m in long_ms:
+                jobs.append(_make_e1_job(pcfg, exp_dir, opt, lr, aux_lr, m, seed, total_steps=pcfg.long_steps))
 
-        # 1-seed batch-vs-step doubling sanity check: BS=256 for 2x steps near M*
-        if pcfg.run_step_doubling_check:
-            for m in stepcheck_ms:
+    # Optional replication check against Raventós et al. [2]:
+    # Adam under decaying triangle schedule, BS=256 and BS=512, 5 M values around 2^11.5, seed 0
+    if pcfg.run_raventos_check and "adam" in tuned and tuned["adam"].get("active"):
+        rav_ms = default_raventos_check_grid()
+        adam_lr = float(tuned["adam"]["lr"])
+        stage3_plan["raventos_check"] = {"optimizer": "adam", "lr": adam_lr, "ms": rav_ms, "batch_sizes": [256, 512]}
+        for m in rav_ms:
+            for bs in (256, 512):
                 jobs.append(
                     _make_e1_job(
                         pcfg,
                         exp_dir,
-                        opt,
-                        lr,
-                        aux_lr,
+                        "adam",
+                        adam_lr,
+                        None,
                         m,
-                        batch_size=256,
                         seed=seed0,
-                        total_steps=2 * pcfg.total_steps,
-                        tag_suffix="_stepcheck_2x",
+                        total_steps=pcfg.base_steps,
+                        batch_size=bs,
+                        schedule="one_cycle_triangle",
+                        use_ema=False,
+                        run_prefix="ravcheck",
+                        extra_tags=["raventos_check"],
                     )
                 )
 
     with (exp_dir / "stage3_plan.json").open("w", encoding="utf-8") as f:
-        json.dump(focus_plan, f, indent=2)
+        json.dump(stage3_plan, f, indent=2)
 
     return run_jobs_parallel(jobs, exp_dir, pcfg.workers_per_gpu, stage_name="stage3_grid_multiseed")
 
@@ -582,9 +695,9 @@ def stage5_diagnostics(pcfg: PipelineConfig, exp_dir: Path) -> list[dict]:
 
 
 def stage6_plot_and_sync(pcfg: PipelineConfig, exp_dir: Path) -> dict:
-    """Generate plots + report.md, upload plots to W&B if active, and optionally sync to S3."""
+    """Generate plots + report.md, upload plots & results artifact to W&B, optionally sync to S3."""
     print(f"\n=== [stage6_plot] Generating figures and report in {exp_dir} ===", flush=True)
-    thresholds = generate_all_outputs(exp_dir)
+    thresholds = generate_all_outputs(exp_dir, off_line_threshold=pcfg.off_line_threshold)
 
     if pcfg.wandb_project and os.environ.get("WANDB_MODE", "") != "disabled":
         try:
@@ -647,7 +760,12 @@ def run_pipeline(pcfg: PipelineConfig, stages: list[int]) -> None:
         tuned = json.loads(tuned_path.read_text(encoding="utf-8"))
     else:
         tuned = {
-            opt: {"active": True, "lr": 1e-3 if opt == "adam" else 1e-2, "aux_lr": 1e-3 if opt == "muon" else None}
+            opt: {
+                "active": True,
+                "lr": 1e-3 if opt == "adam" else 1e-2,
+                "aux_lr": 1e-3 if opt == "muon" else None,
+                "threshold_flagged": False,
+            }
             for opt in pcfg.optimizers
         }
 
@@ -672,19 +790,30 @@ def main() -> None:
         choices=["constant_warmup", "one_cycle_triangle"],
         default="constant_warmup",
     )
-    parser.add_argument("--total-steps", type=int, default=500_000)
-    parser.add_argument("--pilot-steps", type=int, default=100_000)
+    parser.add_argument("--base-steps", type=int, default=500_000, help="Base budget (500K) for M=inf & M<=2^8.")
+    parser.add_argument("--long-steps", type=int, default=1_000_000, help="2x budget (1M) for M* grid (M>=2^9).")
+    parser.add_argument("--pilot-steps", type=int, default=500_000, help="Steps for Stage 1 M=inf LR tuning pilot.")
     parser.add_argument("--eval-every", type=int, default=10_000)
-    parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     parser.add_argument("--optimizers", type=str, nargs="+", default=["sgd", "adam", "muon"])
+    parser.add_argument("--no-ema", action="store_true", help="Disable EMA weight evaluation.")
+    parser.add_argument("--ema-decay", type=float, default=0.999)
     parser.add_argument("--workers-per-gpu", type=int, default=4)
-    parser.add_argument("--full-3seed", action="store_true", help="Run all 3 seeds on all 26 cells (234 runs).")
-    parser.add_argument("--no-step-check", action="store_true", help="Skip 1M-step batch-vs-step sanity check.")
+    parser.add_argument(
+        "--full-multiseed",
+        action="store_true",
+        help="Run all seeds on the entire 17-point M grid instead of focusing seeds 2..5 around thresholds.",
+    )
+    parser.add_argument(
+        "--no-raventos-check",
+        action="store_true",
+        help="Skip optional 10-run Raventós et al. [2] replication check (Adam, triangle LR, BS 256 & 512).",
+    )
     parser.add_argument(
         "--finite-ckpt-every",
         type=int,
         default=0,
-        help="Optional periodic checkpoint interval for finite-M runs (0 = best_ridge + final only).",
+        help="Optional periodic checkpoint interval for finite-M runs (0 = best_ridge + 500K/final only).",
     )
     parser.add_argument("--no-wandb-artifacts", action="store_true", help="Disable W&B Model Artifact uploads.")
     parser.add_argument("--no-compile", action="store_true")
@@ -704,14 +833,17 @@ def main() -> None:
     pcfg = PipelineConfig(
         exp_dir=args.exp_dir,
         schedule=args.schedule,  # type: ignore[arg-type]
-        total_steps=args.total_steps,
+        base_steps=args.base_steps,
+        long_steps=args.long_steps,
         pilot_steps=args.pilot_steps,
         eval_every=args.eval_every,
         seeds=args.seeds,
         optimizers=args.optimizers,  # type: ignore[arg-type]
+        use_ema=not args.no_ema,
+        ema_decay=args.ema_decay,
         workers_per_gpu=args.workers_per_gpu,
-        full_3seed=args.full_3seed,
-        run_step_doubling_check=not args.no_step_check,
+        full_multiseed=args.full_multiseed,
+        run_raventos_check=not args.no_raventos_check,
         finite_ckpt_every=args.finite_ckpt_every,
         log_wandb_artifacts=not args.no_wandb_artifacts,
         use_compile=not args.no_compile,
