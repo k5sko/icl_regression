@@ -47,6 +47,7 @@ End-to-end, resumable PyTorch codebase for **CS 182** comparing **SGD with momen
 6. [Output Files Produced](#6-output-files-produced)
 7. [CLI Reference](#7-cli-reference)
 8. [Local Testing & Troubleshooting](#8-local-testing--troubleshooting)
+9. [Seed-0 Analyses: E2 OOD Probes & SGD Plateau Escape](#9-seed-0-analyses-e2-ood-probes--sgd-plateau-escape)
 
 ---
 
@@ -298,3 +299,67 @@ uv run pytest -v
 - **CUDA OOM or CPU contention with many workers:** Default `WORKERS_PER_GPU=6` (12 workers on `2× A100`) fits easily in 40 GB VRAM/GPU; lower to `4` if you see CPU contention.
 - **W&B auth errors:** Run the 3-second W&B verification snippet in Step 3.3 before launching, or run `uv run wandb login` once interactively.
 - **tmux session already exists:** Attach with `tmux attach -t icl_opt`, kill an old finished session with `tmux kill-session -t icl_opt`, or launch under a new name with `SESSION_NAME=icl_opt_2 bash scripts/run_lambda.sh`.
+
+---
+
+## 9. Seed-0 Analyses: E2 OOD Probes & SGD Plateau Escape
+
+Two analyses run **locally on a laptop** (CPU is fine) against the finished seed-0 runs, pulling checkpoints and training curves from W&B instead of re-running the pipeline. Both need a W&B login with access to `cs182-proj/icl_regression` (`wandb login`).
+
+Set up once from the repo root (plain `venv` + `pip` works if you don't have `uv`):
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
+```
+
+### 9.1 E2 OOD probes on the seed-0 $M=\infty$ runs
+
+```bash
+python scripts/run_e2_seed0.py --download      # fetch checkpoints from W&B, then evaluate
+python scripts/run_e2_seed0.py                 # re-evaluate checkpoints already in e2_seed0/runs/
+```
+
+- Downloads the `model-e1_{sgd,adam,muon}_M_inf_bs256_500k_s0` artifacts (22 EMA checkpoints each, ~37 MB per run) into `e2_seed0/runs/` (git-ignored), then runs the same probe suite as pipeline Stage 4 (`icl_opt.eval_ood`) on every checkpoint.
+- Error metric: squared gap to ridge divided by ridge's mean squared prediction (0 = matches ridge, ≈1 = no better than predicting 0). Query-scale probes are read at the query position $x_K$ only.
+- To add more seeds, append their run IDs to `RUN_IDS` at the top of the script.
+
+| Output | Contents |
+|---|---|
+| `e2_seed0/ood_results.json` | Every checkpoint × every probe (same format as Stage 4's `ood_results.json`) |
+| `e2_seed0/e2_final.csv` | Final (500K) checkpoint, one row per optimizer × probe |
+| `e2_seed0/e2_trajectory.csv` | Every checkpoint: in-distribution $\Delta_{\mathrm{ridge}}$ + each probe's error |
+| `e2_seed0/fig_e2_seed0.{png,pdf}` | Top: each probe at the final checkpoint. Bottom: probe error vs. in-distribution $\Delta_{\mathrm{ridge}}$ through training (matched-loss comparison) |
+
+**Seed-0 results (one seed, so no seed-spread test yet):**
+- **SGD** outputs ≈0 at every checkpoint (error 1.000 on every probe). All six SGD pilot LRs ($3\times10^{-3}$ to $1$) stall at the same $\Delta_{\mathrm{ridge}} \approx 0.647$, so SGD is excluded from E2 (see 9.2).
+- **Final checkpoint:** Muon has lower error than Adam on in-distribution (0.0030 vs 0.0051), inputs ×3 (0.19 vs 0.28) and skewed covariance (0.012 vs 0.031). Query ×16 saturates for both (≈0.9), consistent with H2's prediction of no optimizer effect when the query is scaled up.
+- **Matched in-distribution $\Delta_{\mathrm{ridge}}$:** at ≈0.0035, Muon is modestly better on input scaling and skewed covariance (0.70–0.86× Adam's error) and Adam is better on query ×4 (Muon 1.4×). Earlier in training (≈0.02 and ≈0.007), Adam is better on nearly every probe by 1.5–3.7×. The curves don't coincide, so the optimizer changes more than speed, but which one is more robust depends on where along training you compare.
+- **Adam's OOD error rises** while its in-distribution error keeps falling (inputs ×3: 0.18 at ~50K → 0.34 at ~280K → 0.28 at 500K); Muon's stays flat or falls.
+
+### 9.2 SGD plateau escape vs. task diversity $M$
+
+```bash
+python scripts/pull_histories.py   # full training curves of every finished seed-0 E1 run -> escape/histories.csv
+python scripts/plot_escape.py      # escape steps + figure
+```
+
+- **Escape step:** the first step where seen-task loss has fallen a fraction (10%, 25%, 50%) of the way from its step-0 (≈predict-0) value to its best value, linearly interpolated between evals. Runs only evaluate every 10K steps, so escapes inside the first interval are plotted as upper bounds and left out of the fit.
+- Where an $M$ has duplicate finished runs (an earlier launch on Dec 7, ~9:30 am), the latest run is used.
+- `pull_histories.py` only keeps rows that have seen-task metrics, so the $M=\infty$ runs are not in `histories.csv`.
+
+| Output | Contents |
+|---|---|
+| `escape/histories.csv` | One row per run × eval step (seen/new loss, $\Delta_{\mathrm{ridge}}$, $d_{\mathrm{rel}}$, reference losses) |
+| `escape/escape_steps.csv` | Escape step per optimizer × $M$ × threshold (`first_interval=True` means only bounded) |
+| `escape/fig_escape_vs_M.{png,pdf}` | (A) SGD seen-task loss curves for every $M$; (B) escape step vs. $M$ with a power-law fit and a $\sqrt{M}$ reference |
+
+**Seed-0 results:**
+- SGD sits at the predict-0 loss before learning at every finite $M$, and the wait grows with $M$: ~13K steps at $M=64$, ~24K at $M=1024$, ~140K at $M=32768$, and no escape within 500K at $M=\infty$.
+- Fit for $M \ge 64$: escape step $\propto M^{0.45}$ (10% threshold); stricter thresholds give ≈$M^{0.38}$. Roughly $\sqrt{M}$, but not pinned down at this eval resolution.
+- For $M = 2896$–$8192$, SGD escapes in two stages: a drop to ≈0.77, a shelf of tens of thousands of steps, then a drop to ridge level (≈0.38).
+- Adam and Muon escape before the first eval (10K) at every $M$, so these runs can't show whether their escape time depends on $M$.
+
+**Known issues surfaced by these analyses:**
+- **SGD at $M=\infty$ never learns at any LR**, so its tuned LR (0.01) is effectively arbitrary, and its finite-$M$ learning may run through the task-pool mean rather than in-context learning. Read SGD's E1 thresholds with that in mind.
+- **Adam spikes late in 1M-step runs** under the constant LR: seen-task loss at 1M jumps to 0.45 ($M=1024$), 1.01 ($M=2048$) and 0.71 ($M=4096$), and $M=5793$ diverged at 960K. This corrupts the 1M side of Adam's $M^*$ comparison.
+- **Next step for the scaling claim:** rerun a few SGD $M$ values with `--eval-every 1000` for the first ~200K steps to resolve escape steps to 1K instead of 10K.
