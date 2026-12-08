@@ -1,0 +1,11 @@
+{
+	"adam": {
+	  "active": true,
+	  "lr": 0.001,
+	  "aux_lr": null,
+	  "pilot_delta_ridge": 0.0035957512445747852,
+	  "reached_ridge_level": true,
+	  "threshold_flagged": false,
+	  "pilot_run_id": "pilot_adam_lr1e-03"
+	}
+}

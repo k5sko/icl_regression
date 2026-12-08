@@ -17,6 +17,7 @@ TERMINATE_DELAY_SEC="${TERMINATE_DELAY_SEC:-60}"
 LAMBDA_API_KEY="${LAMBDA_API_KEY:-}"
 LAMBDA_INSTANCE_ID="${LAMBDA_INSTANCE_ID:-}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
+CUSTOM_CMD="${CUSTOM_CMD:-}"
 
 if [ -z "${WANDB_API_KEY:-}" ]; then
   echo "WARNING: WANDB_API_KEY is not set. Set it before running or pass EXTRA_ARGS='--no-wandb'."
@@ -62,6 +63,12 @@ if [ -n "$WANDB_ENTITY" ]; then
   ENTITY_FLAG="--wandb-entity $WANDB_ENTITY"
 fi
 
+if [ -n "$CUSTOM_CMD" ]; then
+  RUN_LINE="${CUSTOM_CMD}"
+else
+  RUN_LINE="uv run icl-pipeline --exp-dir \"${EXP_DIR}\" --schedule \"${SCHEDULE}\" --workers-per-gpu \"${WORKERS_PER_GPU}\" --wandb-project \"${WANDB_PROJECT}\" ${ENTITY_FLAG} ${EXTRA_ARGS}"
+fi
+
 cat > "$RUNNER_SCRIPT" <<EOF
 #!/usr/bin/env bash
 set -u
@@ -71,13 +78,7 @@ export WANDB_API_KEY="${WANDB_API_KEY:-}"
 START_TS=\$(date +%s)
 echo "=== [run_lambda] Starting pipeline at \$(date -u) (AUTO_TERMINATE=${AUTO_TERMINATE}, INSTANCE=${LAMBDA_INSTANCE_ID}) ===" | tee -a "${LOG_FILE}"
 
-uv run icl-pipeline \\
-  --exp-dir "${EXP_DIR}" \\
-  --schedule "${SCHEDULE}" \\
-  --workers-per-gpu "${WORKERS_PER_GPU}" \\
-  --wandb-project "${WANDB_PROJECT}" \\
-  ${ENTITY_FLAG} \\
-  ${EXTRA_ARGS} 2>&1 | tee -a "${LOG_FILE}"
+${RUN_LINE} 2>&1 | tee -a "${LOG_FILE}"
 PIPE_RC=\${PIPESTATUS[0]}
 
 ELAPSED=\$(( \$(date +%s) - START_TS ))

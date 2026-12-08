@@ -1,0 +1,319 @@
+{
+  "adam": {
+    "threshold_flagged": false,
+    "pilot_delta_ridge": 0.0028905230574309826,
+    "m_star_per_seed": {
+      "0": {
+        "log2_m_star": 12.999210523751335,
+        "m_star": 8187.518373588553,
+        "status": "multiple_crossings(2)"
+      },
+      "1": {
+        "log2_m_star": null,
+        "m_star": null,
+        "status": "below_grid_min"
+      },
+      "2": {
+        "log2_m_star": null,
+        "m_star": null,
+        "status": "below_grid_min"
+      },
+      "3": {
+        "log2_m_star": null,
+        "m_star": null,
+        "status": "above_grid_max"
+      },
+      "4": {
+        "log2_m_star": 12.910537822597782,
+        "m_star": 7699.44010257114,
+        "status": "ok"
+      }
+    },
+    "m_half_500k_per_seed": {
+      "0": {
+        "log2_m_half": 7.15732613113749,
+        "m_half": 142.74794150414866,
+        "excluded_off_line": 1,
+        "status": "ok"
+      },
+      "1": {
+        "log2_m_half": 7.377219908139914,
+        "m_half": 166.25108065543083,
+        "excluded_off_line": 1,
+        "status": "ok"
+      },
+      "2": {
+        "log2_m_half": 7.293767940534102,
+        "m_half": 156.90722131620214,
+        "excluded_off_line": 1,
+        "status": "ok"
+      },
+      "3": {
+        "log2_m_half": 7.202023363972,
+        "m_half": 147.23974682887436,
+        "excluded_off_line": 1,
+        "status": "ok"
+      },
+      "4": {
+        "log2_m_half": 7.50659897318021,
+        "m_half": 181.84922576091517,
+        "excluded_off_line": 1,
+        "status": "ok"
+      }
+    },
+    "m_half_1m_per_seed": {
+      "0": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 3,
+        "status": "below_grid_min"
+      },
+      "1": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      },
+      "2": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      },
+      "3": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 1,
+        "status": "below_grid_min"
+      },
+      "4": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      }
+    },
+    "log2_m_star_mean": 12.95487417317456,
+    "log2_m_star_min": 12.910537822597782,
+    "log2_m_star_max": 12.999210523751335,
+    "log2_m_half_500k_mean": 7.307387263392743,
+    "log2_m_half_500k_min": 7.15732613113749,
+    "log2_m_half_500k_max": 7.50659897318021,
+    "log2_m_half_1m_mean": null,
+    "log2_m_half_1m_min": null,
+    "log2_m_half_1m_max": null
+  },
+  "muon": {
+    "threshold_flagged": false,
+    "pilot_delta_ridge": 0.0018926432821899652,
+    "m_star_per_seed": {
+      "0": {
+        "log2_m_star": 14.56896049271222,
+        "m_star": 24304.91541226143,
+        "status": "multiple_crossings(2)"
+      },
+      "1": {
+        "log2_m_star": null,
+        "m_star": null,
+        "status": "above_grid_max"
+      },
+      "2": {
+        "log2_m_star": 14.575932715878368,
+        "m_star": 24422.65993164247,
+        "status": "ok"
+      },
+      "3": {
+        "log2_m_star": null,
+        "m_star": null,
+        "status": "above_grid_max"
+      },
+      "4": {
+        "log2_m_star": 14.759368756623243,
+        "m_star": 27734.012873685835,
+        "status": "ok"
+      }
+    },
+    "m_half_500k_per_seed": {
+      "0": {
+        "log2_m_half": 8.052738453261089,
+        "m_half": 265.53136111443297,
+        "excluded_off_line": 1,
+        "status": "ok"
+      },
+      "1": {
+        "log2_m_half": 8.022805960157374,
+        "m_half": 260.07897410787,
+        "excluded_off_line": 1,
+        "status": "ok"
+      },
+      "2": {
+        "log2_m_half": 8.034357847456977,
+        "m_half": 262.1698273000033,
+        "excluded_off_line": 1,
+        "status": "ok"
+      },
+      "3": {
+        "log2_m_half": 7.9909095119519735,
+        "m_half": 254.39200353312975,
+        "excluded_off_line": 1,
+        "status": "ok"
+      },
+      "4": {
+        "log2_m_half": 7.965760932097337,
+        "m_half": 249.99595334164735,
+        "excluded_off_line": 1,
+        "status": "ok"
+      }
+    },
+    "m_half_1m_per_seed": {
+      "0": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      },
+      "1": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      },
+      "2": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      },
+      "3": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      },
+      "4": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      }
+    },
+    "log2_m_star_mean": 14.634753988404611,
+    "log2_m_star_min": 14.56896049271222,
+    "log2_m_star_max": 14.759368756623243,
+    "log2_m_half_500k_mean": 8.01331454098495,
+    "log2_m_half_500k_min": 7.965760932097337,
+    "log2_m_half_500k_max": 8.052738453261089,
+    "log2_m_half_1m_mean": null,
+    "log2_m_half_1m_min": null,
+    "log2_m_half_1m_max": null
+  },
+  "sgd": {
+    "threshold_flagged": true,
+    "pilot_delta_ridge": 0.6465959548950195,
+    "m_star_per_seed": {
+      "0": {
+        "log2_m_star": 10.988215039758167,
+        "m_star": 2031.338621545255,
+        "status": "ok"
+      },
+      "1": {
+        "log2_m_star": 10.259682187109426,
+        "m_star": 1225.9480983148765,
+        "status": "ok"
+      },
+      "2": {
+        "log2_m_star": 10.417308428849818,
+        "m_star": 1367.4841811037563,
+        "status": "ok"
+      },
+      "3": {
+        "log2_m_star": 11.006412281312523,
+        "m_star": 2057.1229119298723,
+        "status": "ok"
+      },
+      "4": {
+        "log2_m_star": 10.964631529124544,
+        "m_star": 1998.4025797762856,
+        "status": "ok"
+      }
+    },
+    "m_half_500k_per_seed": {
+      "0": {
+        "log2_m_half": 7.164772032762929,
+        "m_half": 143.4865831856388,
+        "excluded_off_line": 1,
+        "status": "ok"
+      },
+      "1": {
+        "log2_m_half": 7.493329771173742,
+        "m_half": 180.18433386250456,
+        "excluded_off_line": 2,
+        "status": "ok"
+      },
+      "2": {
+        "log2_m_half": 7.4188912796401905,
+        "m_half": 171.12316721909636,
+        "excluded_off_line": 2,
+        "status": "ok"
+      },
+      "3": {
+        "log2_m_half": 7.112958195195644,
+        "m_half": 138.42475854985554,
+        "excluded_off_line": 2,
+        "status": "ok"
+      },
+      "4": {
+        "log2_m_half": 7.314733011649293,
+        "m_half": 159.20402624489057,
+        "excluded_off_line": 1,
+        "status": "ok"
+      }
+    },
+    "m_half_1m_per_seed": {
+      "0": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      },
+      "1": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      },
+      "2": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      },
+      "3": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      },
+      "4": {
+        "log2_m_half": null,
+        "m_half": null,
+        "excluded_off_line": 0,
+        "status": "below_grid_min"
+      }
+    },
+    "log2_m_star_mean": 10.727249893230896,
+    "log2_m_star_min": 10.259682187109426,
+    "log2_m_star_max": 11.006412281312523,
+    "log2_m_half_500k_mean": 7.30093685808436,
+    "log2_m_half_500k_min": 7.112958195195644,
+    "log2_m_half_500k_max": 7.493329771173742,
+    "log2_m_half_1m_mean": null,
+    "log2_m_half_1m_min": null,
+    "log2_m_half_1m_max": null
+  },
+  "_raventos_check_adam": {
+    "log2_m_star": 11.054433457377346,
+    "m_star": 2126.7481110483754,
+    "status": "ok"
+  }
+}

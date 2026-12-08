@@ -1,0 +1,29 @@
+{
+  "sgd": {
+    "active": true,
+    "lr": 0.01,
+    "aux_lr": null,
+    "pilot_delta_ridge": 0.6465959548950195,
+    "reached_ridge_level": false,
+    "threshold_flagged": true,
+    "pilot_run_id": "pilot_sgd_lr1e-02"
+  },
+  "adam": {
+    "active": true,
+    "lr": 0.003,
+    "aux_lr": null,
+    "pilot_delta_ridge": 0.0028905230574309826,
+    "reached_ridge_level": true,
+    "threshold_flagged": false,
+    "pilot_run_id": "pilot_adam_lr3e-03"
+  },
+  "muon": {
+    "active": true,
+    "lr": 0.001,
+    "aux_lr": 0.003,
+    "pilot_delta_ridge": 0.0018926432821899652,
+    "reached_ridge_level": true,
+    "threshold_flagged": false,
+    "pilot_run_id": "pilot_muon_lr1e-03_aux3e-03"
+  }
+}

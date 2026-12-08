@@ -236,7 +236,7 @@ def stage0_benchmark(pcfg: PipelineConfig, exp_dir: Path) -> dict:
     return summary
 
 
-def _pick_best_pilot(records: list[dict]) -> dict | None:
+def _pick_best_pilot(records: list[dict], require_late_stability: bool = False) -> dict | None:
     valid = [
         r
         for r in records
@@ -246,6 +246,15 @@ def _pick_best_pilot(records: list[dict]) -> dict | None:
     ]
     if not valid:
         return None
+    if require_late_stability:
+        stable = [
+            r
+            for r in valid
+            if r.get("mid_new_delta_ridge") is None
+            or float(r["final_new_delta_ridge"]) <= float(r["mid_new_delta_ridge"]) * 1.10
+        ]
+        if stable:
+            valid = stable
     return min(valid, key=lambda r: float(r["final_new_delta_ridge"]))
 
 
@@ -325,9 +334,14 @@ def stage1_lr_pilot(pcfg: PipelineConfig, exp_dir: Path) -> dict:
                 flush=True,
             )
 
-    # Pass 2: Muon reuses Adam's tuned LR for its Adam-handled parameters (per revised proposal)
+    # Pass 2: Muon reuses Adam's tuned LR for its Adam-handled parameters (or explicit override)
     if "muon" in pcfg.optimizers:
-        adam_lr = float(tuned["adam"]["lr"]) if ("adam" in tuned and tuned["adam"].get("active")) else 1e-3
+        if pcfg.muon_aux_lr_override is not None:
+            adam_lr = float(pcfg.muon_aux_lr_override)
+        elif "adam" in tuned and tuned["adam"].get("active"):
+            adam_lr = float(tuned["adam"]["lr"])
+        else:
+            adam_lr = 1e-3
         aux_tag = f"{adam_lr:.0e}".replace("+", "")
         muon_jobs: list[TrainConfig] = []
         for lr in pcfg.muon_lr_grid:
@@ -364,7 +378,7 @@ def stage1_lr_pilot(pcfg: PipelineConfig, exp_dir: Path) -> dict:
                 )
             )
         pass2_res = run_jobs_parallel(muon_jobs, exp_dir, pcfg.workers_per_gpu, stage_name="stage1_pilot_muon")
-        best_muon = _pick_best_pilot(pass2_res)
+        best_muon = _pick_best_pilot(pass2_res, require_late_stability=(pcfg.pilot_steps >= pcfg.long_steps))
         if best_muon is None:
             tuned["muon"] = {"active": False, "reason": "all_pilot_runs_failed_or_diverged"}
         else:
@@ -796,6 +810,19 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=10_000)
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     parser.add_argument("--optimizers", type=str, nargs="+", default=["sgd", "adam", "muon"])
+    parser.add_argument(
+        "--muon-aux-lr",
+        type=float,
+        default=None,
+        help="Optional override for Muon's auxiliary Adam LR in Stage 1 (default: reuse Adam's tuned LR or 1e-3).",
+    )
+    parser.add_argument(
+        "--muon-lr-grid",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Optional override for Stage 1 Muon LR grid (e.g. 1e-4 3e-4 5e-4 1e-3).",
+    )
     parser.add_argument("--no-ema", action="store_true", help="Disable EMA weight evaluation.")
     parser.add_argument("--ema-decay", type=float, default=0.999)
     parser.add_argument("--workers-per-gpu", type=int, default=6)
@@ -839,6 +866,8 @@ def main() -> None:
         eval_every=args.eval_every,
         seeds=args.seeds,
         optimizers=args.optimizers,  # type: ignore[arg-type]
+        muon_aux_lr_override=args.muon_aux_lr,
+        **({"muon_lr_grid": args.muon_lr_grid} if args.muon_lr_grid else {}),
         use_ema=not args.no_ema,
         ema_decay=args.ema_decay,
         workers_per_gpu=args.workers_per_gpu,

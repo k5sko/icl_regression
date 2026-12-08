@@ -464,23 +464,421 @@ def plot_q1_speed_controls(summaries: list[dict], out_dir: Path) -> None:
     plt.close(fig)
 
 
-def plot_q2_ood(ood_records: list[dict], out_dir: Path) -> None:
-    """Figure 3: Q2 OOD probes using relative squared gap to ridge (gap / E[ridge^2])."""
+def _fmt_scale_tick(val: float) -> str:
+    """Format shift scale values cleanly (e.g., 1/16, 1/3, 1, 4, 16)."""
+    for denom in (16, 8, 4, 3, 2):
+        if abs(val - 1.0 / denom) < 1e-3:
+            return f"1/{denom}"
+    if abs(val - round(val)) < 1e-3:
+        return str(int(round(val)))
+    return f"{val:g}"
+
+
+def _plot_ood_vs_id_panel(
+    ax: plt.Axes,
+    ood_records: list[dict],
+    optimizers: list[str],
+    probe_key: str,
+    metric_field: str,
+    title: str,
+    ylabel: str,
+    annotate_trapped: bool = True,
+) -> None:
+    """Plot OOD relative error vs in-distribution Delta_ridge across training checkpoints.
+
+    Shows faint per-seed trajectories plus a bold step-wise geometric-mean trajectory
+    ending in a star marker at the final checkpoint. Optimizers trapped at the M=inf
+    saddle point (id_delta_ridge > 0.35 with minimal motion) are rendered cleanly as a
+    final-checkpoint marker instead of a tangled cluster.
+    """
+    for opt in optimizers:
+        color = OPT_COLORS[opt]
+        marker = OPT_MARKERS[opt]
+        by_seed: dict[int, list[tuple[int, float, float]]] = defaultdict(list)
+        by_step: dict[int, list[tuple[float, float]]] = defaultdict(list)
+
+        for rec in ood_records:
+            if rec["optimizer"] != opt or int(rec["step"]) <= 0:
+                continue
+            probe = rec.get("probes", {}).get(probe_key)
+            if probe is None:
+                continue
+            id_dr = float(rec["id_delta_ridge"])
+            ood_val = float(probe[metric_field])
+            if id_dr <= 0 or ood_val <= 0 or math.isnan(id_dr) or math.isnan(ood_val):
+                continue
+            step = int(rec["step"])
+            by_seed[int(rec["seed"])].append((step, id_dr, ood_val))
+            by_step[step].append((id_dr, ood_val))
+
+        if not by_step:
+            continue
+
+        all_id = [x for pts in by_step.values() for x, _ in pts]
+        is_trapped = (min(all_id) > 0.35) and (max(all_id) / max(min(all_id), 1e-12) < 1.35)
+
+        if is_trapped:
+            final_step = max(by_step.keys())
+            final_pts = by_step[final_step]
+            xs_f = [p[0] for p in final_pts]
+            ys_f = [p[1] for p in final_pts]
+            ax.scatter(xs_f, ys_f, color=color, marker=marker, s=26, alpha=0.40, zorder=3)
+            gx = float(np.exp(np.mean(np.log(xs_f))))
+            gy = float(np.exp(np.mean(np.log(ys_f))))
+            ax.scatter(
+                [gx],
+                [gy],
+                color=color,
+                marker="*",
+                s=115,
+                edgecolors="white",
+                linewidths=0.8,
+                zorder=6,
+                label=OPT_LABELS[opt],
+            )
+            if annotate_trapped:
+                ax.annotate(
+                    "SGD trapped\n(M=∞ saddle)",
+                    xy=(gx, gy),
+                    xytext=(10, -24),
+                    textcoords="offset points",
+                    fontsize=7.8,
+                    color=color,
+                    arrowprops={"arrowstyle": "->", "color": color, "lw": 0.8, "alpha": 0.8},
+                )
+            continue
+
+        # Faint per-seed trajectories sorted by training step
+        for seed in sorted(by_seed):
+            pts = sorted(by_seed[seed], key=lambda t: t[0])
+            xs = [t[1] for t in pts]
+            ys = [t[2] for t in pts]
+            ax.plot(xs, ys, color=color, linewidth=0.95, alpha=0.22, zorder=2)
+
+        # Bold step-wise geometric-mean trajectory across seeds
+        steps_sorted = sorted(by_step.keys())
+        mean_xs = [float(np.exp(np.mean(np.log([p[0] for p in by_step[s]])))) for s in steps_sorted]
+        mean_ys = [float(np.exp(np.mean(np.log([p[1] for p in by_step[s]])))) for s in steps_sorted]
+        ax.plot(
+            mean_xs,
+            mean_ys,
+            color=color,
+            marker=marker,
+            markersize=3.6,
+            linewidth=2.2,
+            alpha=0.95,
+            label=OPT_LABELS[opt],
+            zorder=4,
+        )
+        # Highlight final 500K checkpoint with a star marker
+        ax.scatter(
+            [mean_xs[-1]],
+            [mean_ys[-1]],
+            color=color,
+            marker="*",
+            s=115,
+            edgecolors="white",
+            linewidths=0.8,
+            zorder=6,
+        )
+
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.invert_xaxis()
+    ax.set_xlabel(r"In-distribution $\Delta_{\mathrm{ridge}}$ (better $\to$)")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+
+
+def plot_q1_threshold_summary(
+    thresholds: dict[str, dict],
+    out_dir: Path,
+    stage3_plan: dict[str, dict] | None = None,
+) -> None:
+    """Figure 1b (1x2): Clean 5-seed M* and M_{1/2} comparison with mean ± SD error bars and seed dots."""
+    optimizers = [o for o in ["sgd", "adam", "muon"] if o in thresholds]
+    if not optimizers:
+        return
+    _setup_style()
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.8))
+    x_pos = np.arange(len(optimizers))
+    rng = np.random.default_rng(42)
+
+    # --- Panel A: Crossover threshold log2(M*) (500K -> 1M) ---
+    ax = axes[0]
+    y_vals_a: list[float] = []
+    has_censored = False
+
+    for i, opt in enumerate(optimizers):
+        info = thresholds[opt]
+        color = OPT_COLORS[opt]
+        per_seed = info.get("m_star_per_seed", {})
+        crossed = [
+            float(v["log2_m_star"])
+            for _, v in sorted(per_seed.items(), key=lambda kv: int(kv[0]))
+            if v.get("log2_m_star") is not None
+        ]
+        n_above = sum(1 for v in per_seed.values() if v.get("status") == "above_grid_max")
+        n_total = len(per_seed)
+
+        # Infer upper grid bound from stage3_plan if available
+        grid_max_log2: float | None = None
+        if stage3_plan and opt in stage3_plan and stage3_plan[opt].get("long_1m_ms"):
+            grid_max_log2 = math.log2(max(stage3_plan[opt]["long_1m_ms"]))
+        elif opt == "muon":
+            grid_max_log2 = 15.0
+        elif opt in ("adam", "sgd"):
+            grid_max_log2 = 12.0
+
+        if crossed:
+            mean_v = float(np.mean(crossed))
+            sd_v = float(np.std(crossed, ddof=1)) if len(crossed) > 1 else 0.0
+            y_vals_a.extend(crossed)
+            y_vals_a.extend([mean_v - sd_v, mean_v + sd_v])
+
+            # Translucent bar + mean ± SD error bar
+            ax.bar(
+                i,
+                mean_v,
+                width=0.48,
+                color=color,
+                alpha=0.22,
+                edgecolor=color,
+                linewidth=1.4,
+                zorder=2,
+            )
+            ax.errorbar(
+                i,
+                mean_v,
+                yerr=sd_v,
+                fmt="none",
+                ecolor=color,
+                elinewidth=2.0,
+                capsize=6,
+                capthick=1.8,
+                zorder=5,
+            )
+            jitter = rng.uniform(-0.11, 0.11, size=len(crossed))
+            ax.scatter(
+                i + jitter,
+                crossed,
+                color=color,
+                marker=OPT_MARKERS[opt],
+                s=48,
+                edgecolors="white",
+                linewidths=0.7,
+                zorder=6,
+                label="Observed seed" if i == 0 else None,
+            )
+
+            # Right-censored seeds (above grid max) shown honestly at the grid ceiling
+            top_y = max(max(crossed), mean_v + sd_v)
+            if n_above > 0 and grid_max_log2 is not None:
+                has_censored = True
+                y_vals_a.append(grid_max_log2)
+                c_jitter = np.linspace(-0.07, 0.07, n_above) if n_above > 1 else np.array([0.0])
+                ax.scatter(
+                    i + c_jitter,
+                    [grid_max_log2] * n_above,
+                    facecolors="white",
+                    edgecolors=color,
+                    marker="^",
+                    s=64,
+                    linewidths=1.6,
+                    zorder=6,
+                )
+                top_y = max(top_y, grid_max_log2)
+
+            sub_txt = f"n={len(crossed)}/{n_total}"
+            if n_above > 0 and grid_max_log2 is not None:
+                sub_txt += f" (+{n_above} > {int(round(grid_max_log2))})"
+            ax.annotate(
+                f"{mean_v:.2f} ± {sd_v:.2f}\n({sub_txt})",
+                xy=(i, top_y),
+                xytext=(0, 8),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=8.2,
+                fontweight="bold",
+                color=color,
+            )
+
+    rav = thresholds.get("_raventos_check_adam", {})
+    if rav.get("log2_m_star") is not None:
+        rav_v = float(rav["log2_m_star"])
+        ax.axhline(rav_v, color="#555555", linestyle="--", linewidth=1.1, alpha=0.8, zorder=1)
+        ax.text(
+            len(optimizers) - 0.52,
+            rav_v + 0.12,
+            f"Raventós check (Adam): {rav_v:.2f}",
+            ha="right",
+            va="bottom",
+            fontsize=7.8,
+            color="#444444",
+        )
+
+    ax.set_xticks(
+        x_pos,
+        [f"{OPT_LABELS[o]}*" if thresholds[o].get("threshold_flagged") else OPT_LABELS[o] for o in optimizers],
+    )
+    ax.set_xlim(-0.55, len(optimizers) - 0.45)
+    if y_vals_a:
+        lo_a = math.floor(min(y_vals_a) - 0.8)
+        hi_a = math.ceil(max(y_vals_a) + 1.4)
+        ax.set_ylim(lo_a, hi_a)
+    ax.set_ylabel(r"Crossover threshold $\log_2 M^*$ (mean $\pm$ SD)")
+    ax.set_title(r"(A) Crossover $M^*$ (500K $\to$ 1M steps, 5 seeds)")
+
+    # Secondary right axis showing raw task count M = 2^y
+    ax_r = ax.twinx()
+    ax_r.set_ylim(ax.get_ylim())
+    ax_r.spines["top"].set_visible(False)
+    ax_r.grid(False)
+    r_ticks = [t for t in range(int(math.ceil(ax.get_ylim()[0])), int(math.floor(ax.get_ylim()[1])) + 1) if t % 1 == 0]
+    ax_r.set_yticks(r_ticks)
+    ax_r.set_yticklabels([f"{2**t:,}" if 2**t < 1024 else f"{2**t // 1024}K" for t in r_ticks], fontsize=8.2)
+    ax_r.set_ylabel(r"Task count $M$", fontsize=9.2, color="#444444")
+
+    if has_censored:
+        from matplotlib.lines import Line2D
+
+        leg_handles = [
+            Line2D([0], [0], marker="o", color="none", markerfacecolor="#444444", markeredgecolor="white", markersize=7, label="Crossed seed"),
+            Line2D([0], [0], marker="^", color="none", markerfacecolor="white", markeredgecolor="#444444", markeredgewidth=1.4, markersize=7, label="Right-censored (> grid max)"),
+        ]
+        ax.legend(handles=leg_handles, loc="upper left", frameon=False, fontsize=8.0)
+
+    # --- Panel B: Half-transition threshold log2(M_{1/2}) (500K) ---
+    ax = axes[1]
+    y_vals_b: list[float] = []
+
+    for i, opt in enumerate(optimizers):
+        info = thresholds[opt]
+        color = OPT_COLORS[opt]
+        per_seed = info.get("m_half_500k_per_seed", {})
+        vals = [
+            float(v["log2_m_half"])
+            for _, v in sorted(per_seed.items(), key=lambda kv: int(kv[0]))
+            if v.get("log2_m_half") is not None
+        ]
+        if not vals:
+            continue
+        mean_v = float(np.mean(vals))
+        sd_v = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+        y_vals_b.extend(vals)
+        y_vals_b.extend([mean_v - sd_v, mean_v + sd_v])
+
+        ax.bar(
+            i,
+            mean_v,
+            width=0.48,
+            color=color,
+            alpha=0.22,
+            edgecolor=color,
+            linewidth=1.4,
+            zorder=2,
+        )
+        ax.errorbar(
+            i,
+            mean_v,
+            yerr=sd_v,
+            fmt="none",
+            ecolor=color,
+            elinewidth=2.0,
+            capsize=6,
+            capthick=1.8,
+            zorder=5,
+        )
+        jitter = rng.uniform(-0.11, 0.11, size=len(vals))
+        ax.scatter(
+            i + jitter,
+            vals,
+            color=color,
+            marker=OPT_MARKERS[opt],
+            s=48,
+            edgecolors="white",
+            linewidths=0.7,
+            zorder=6,
+        )
+        top_y = max(max(vals), mean_v + sd_v)
+        ax.annotate(
+            f"{mean_v:.2f} ± {sd_v:.2f}\n(M ≈ {2**mean_v:.0f}, n={len(vals)}/{len(per_seed)})",
+            xy=(i, top_y),
+            xytext=(0, 8),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=8.2,
+            fontweight="bold",
+            color=color,
+        )
+
+    ax.set_xticks(
+        x_pos,
+        [f"{OPT_LABELS[o]}*" if thresholds[o].get("threshold_flagged") else OPT_LABELS[o] for o in optimizers],
+    )
+    ax.set_xlim(-0.55, len(optimizers) - 0.45)
+    if y_vals_b:
+        lo_b = min(y_vals_b) - 0.45
+        hi_b = max(y_vals_b) + 0.55
+        ax.set_ylim(lo_b, hi_b)
+    ax.set_ylabel(r"Half-transition threshold $\log_2 M_{1/2}$ (mean $\pm$ SD)")
+    ax.set_title(r"(B) Relative-distance $M_{1/2}$ (500K steps, 5 seeds)")
+
+    # Secondary right axis showing raw task count M = 2^y
+    ax_r2 = ax.twinx()
+    ax_r2.set_ylim(ax.get_ylim())
+    ax_r2.spines["top"].set_visible(False)
+    ax_r2.grid(False)
+    r2_ticks = [t for t in [6.5, 7.0, 7.5, 8.0, 8.5] if ax.get_ylim()[0] <= t <= ax.get_ylim()[1]]
+    ax_r2.set_yticks(r2_ticks)
+    ax_r2.set_yticklabels([f"{2**t:.0f}" for t in r2_ticks], fontsize=8.2)
+    ax_r2.set_ylabel(r"Task count $M$", fontsize=9.2, color="#444444")
+
+    fig.text(
+        0.5,
+        -0.02,
+        r"*SGD+Mom is flagged on $M=\infty$ pilot ($\Delta_{\mathrm{ridge}}=0.647$, trapped at saddle) "
+        r"but converges cleanly to Ridge at all finite $M$ shown here.",
+        ha="center",
+        fontsize=8.2,
+        color="#555555",
+    )
+
+    fig.tight_layout()
+    for ext in ("png", "pdf"):
+        fig.savefig(out_dir / f"fig1b_q1_thresholds_bars.{ext}", bbox_inches="tight", dpi=220)
+    plt.close(fig)
+
+
+def plot_q2_ood(
+    ood_records: list[dict],
+    out_dir: Path,
+    query_traj_scale: float = 4.0,
+    input_traj_scale: float = 3.0,
+) -> None:
+    """Figure 3 (2x3): Q2 OOD probes — Row 1 final sweeps, Row 2 OOD error vs ID Delta_ridge for all 3 probes."""
     if not ood_records:
         return
     _setup_style()
     optimizers = [o for o in ["sgd", "adam", "muon"] if any(r["optimizer"] == o for r in ood_records)]
+    if not optimizers:
+        return
 
     final_by_os: dict[tuple[str, int], dict] = {}
     for r in ood_records:
         key = (r["optimizer"], int(r["seed"]))
-        if key not in final_by_os or r["step"] > final_by_os[key]["step"]:
+        if key not in final_by_os or int(r["step"]) > int(final_by_os[key]["step"]):
             final_by_os[key] = r
 
-    fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.3))
+    fig, axes = plt.subplots(2, 3, figsize=(15.2, 8.2))
+    rel_err_lbl = r"$\mathbb{E}[(f-\hat{y}_r)^2] / \mathbb{E}[\hat{y}_r^2]$"
 
-    # Panel A: Query scaling (final checkpoints, squared gap / E[ridge^2] on query x_K)
-    ax = axes[0]
+    # --- Row 1, Panel A: Query scaling (final checkpoints) ---
+    ax = axes[0, 0]
+    all_q_scales: set[float] = set()
     for opt in optimizers:
         by_scale: dict[float, list[float]] = defaultdict(list)
         for (o, _), rec in final_by_os.items():
@@ -488,26 +886,40 @@ def plot_q2_ood(ood_records: list[dict], out_dir: Path) -> None:
                 continue
             for p in rec["probes"].values():
                 if p["shift_type"] == "query_scale" and abs(p["noise_var"] - 0.25) < 1e-6:
-                    by_scale[p["shift_param"]].append(p["rel_ridge_err_last"])
+                    by_scale[float(p["shift_param"])].append(float(p["rel_ridge_err_last"]))
         if not by_scale:
             continue
         xs = sorted(by_scale.keys())
+        all_q_scales.update(xs)
         means = [float(np.mean(by_scale[x])) for x in xs]
         lows = [float(np.min(by_scale[x])) for x in xs]
         highs = [float(np.max(by_scale[x])) for x in xs]
-        ax.plot(xs, means, color=OPT_COLORS[opt], marker=OPT_MARKERS[opt], label=OPT_LABELS[opt])
+        ax.plot(
+            xs,
+            means,
+            color=OPT_COLORS[opt],
+            marker=OPT_MARKERS[opt],
+            markersize=5.0,
+            linewidth=2.1,
+            label=OPT_LABELS[opt],
+        )
         if any(len(by_scale[x]) > 1 for x in xs):
             ax.fill_between(xs, lows, highs, color=OPT_COLORS[opt], alpha=0.16)
+    ax.axvline(1.0, color="gray", linestyle=":", linewidth=1.1, alpha=0.8)
     ax.set_xscale("log", base=2)
     ax.set_yscale("log")
-    ax.set_xlabel("Query scale factor $c$")
-    ax.set_ylabel(r"$\mathbb{E}[(f-\hat{y}_r)^2] / \mathbb{E}[\hat{y}_r^2]$ on $x_K$")
-    ax.set_title(r"(A) Query scaling ($M=\infty$, final)")
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend(frameon=False)
+    if all_q_scales:
+        q_ticks = sorted(all_q_scales)
+        ax.set_xticks(q_ticks)
+        ax.set_xticklabels([_fmt_scale_tick(t) for t in q_ticks])
+    ax.minorticks_off()
+    ax.set_xlabel(r"Query scale factor $c$ ($x_K \mapsto c x_K$)")
+    ax.set_ylabel(f"{rel_err_lbl} on $x_K$")
+    ax.set_title(r"(A) Query scaling ($M=\infty$, final 500K)")
 
-    # Panel B: All-input scaling (final checkpoints, squared gap / E[ridge^2])
-    ax = axes[1]
+    # --- Row 1, Panel B: All-input scaling (final checkpoints) ---
+    ax = axes[0, 1]
+    all_i_scales: set[float] = set()
     for opt in optimizers:
         by_scale = defaultdict(list)
         for (o, _), rec in final_by_os.items():
@@ -515,58 +927,227 @@ def plot_q2_ood(ood_records: list[dict], out_dir: Path) -> None:
                 continue
             for p in rec["probes"].values():
                 if p["shift_type"] == "input_scale" and abs(p["noise_var"] - 0.25) < 1e-6:
-                    by_scale[p["shift_param"]].append(p["rel_ridge_err_all"])
+                    by_scale[float(p["shift_param"])].append(float(p["rel_ridge_err_all"]))
         if not by_scale:
             continue
         xs = sorted(by_scale.keys())
+        all_i_scales.update(xs)
         means = [float(np.mean(by_scale[x])) for x in xs]
         lows = [float(np.min(by_scale[x])) for x in xs]
         highs = [float(np.max(by_scale[x])) for x in xs]
-        ax.plot(xs, means, color=OPT_COLORS[opt], marker=OPT_MARKERS[opt], label=OPT_LABELS[opt])
+        ax.plot(
+            xs,
+            means,
+            color=OPT_COLORS[opt],
+            marker=OPT_MARKERS[opt],
+            markersize=5.0,
+            linewidth=2.1,
+            label=OPT_LABELS[opt],
+        )
         if any(len(by_scale[x]) > 1 for x in xs):
             ax.fill_between(xs, lows, highs, color=OPT_COLORS[opt], alpha=0.16)
+    ax.axvline(1.0, color="gray", linestyle=":", linewidth=1.1, alpha=0.8)
     ax.set_xscale("log")
     ax.set_yscale("log")
-    ax.set_xlabel("Input scale factor $c$")
-    ax.set_ylabel(r"$\mathbb{E}[(f-\hat{y}_r)^2] / \mathbb{E}[\hat{y}_r^2]$")
-    ax.set_title(r"(B) All-input scaling ($M=\infty$, final)")
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend(frameon=False)
+    if all_i_scales:
+        i_ticks = sorted(all_i_scales)
+        ax.set_xticks(i_ticks)
+        ax.set_xticklabels([_fmt_scale_tick(t) for t in i_ticks])
+    ax.minorticks_off()
+    ax.set_xlabel(r"Input scale factor $c$ ($x_k \mapsto c x_k$)")
+    ax.set_ylabel(rel_err_lbl)
+    ax.set_title(r"(B) All-input scaling ($M=\infty$, final 500K)")
 
-    # Panel C: Skewed covariance relative error vs ID Delta_ridge across training checkpoints
-    ax = axes[2]
-    for opt in optimizers:
-        by_seed: dict[int, list[tuple[float, float]]] = defaultdict(list)
-        for rec in ood_records:
-            if rec["optimizer"] != opt or rec["step"] == 0:
-                continue
-            skew = rec["probes"].get("skewed_cov_p2_nv0.25")
-            if skew is not None:
-                by_seed[int(rec["seed"])].append((rec["id_delta_ridge"], skew["rel_ridge_err_all"]))
-        for idx, (seed, pts) in enumerate(sorted(by_seed.items())):
-            pts.sort(key=lambda t: -t[0])
-            xs, ys = zip(*pts)
-            ax.plot(
-                xs,
-                ys,
-                color=OPT_COLORS[opt],
-                marker=OPT_MARKERS[opt],
-                markersize=3.5,
-                alpha=0.85 if idx == 0 else 0.40,
-                label=OPT_LABELS[opt] if idx == 0 else None,
-            )
-    ax.set_xscale("log")
+    # --- Row 1, Panel C: Skewed covariance (final checkpoints, strip + mean/range) ---
+    ax = axes[0, 2]
+    x_pos = np.arange(len(optimizers))
+    rng = np.random.default_rng(0)
+    skew_vals_all: list[float] = []
+    for i, opt in enumerate(optimizers):
+        vals = [
+            float(rec["probes"]["skewed_cov_p2_nv0.25"]["rel_ridge_err_all"])
+            for (o, _), rec in final_by_os.items()
+            if o == opt and "skewed_cov_p2_nv0.25" in rec.get("probes", {})
+        ]
+        if not vals:
+            continue
+        skew_vals_all.extend(vals)
+        mean_v = float(np.mean(vals))
+        lo_v, hi_v = float(np.min(vals)), float(np.max(vals))
+        color = OPT_COLORS[opt]
+        jitter = rng.uniform(-0.08, 0.08, size=len(vals)) if len(vals) > 1 else np.zeros(1)
+        ax.scatter(
+            i + jitter,
+            vals,
+            color=color,
+            marker=OPT_MARKERS[opt],
+            s=42,
+            alpha=0.85,
+            edgecolors="white",
+            linewidths=0.6,
+            zorder=4,
+        )
+        ax.vlines(i, lo_v, hi_v, color=color, linewidth=2.0, alpha=0.7, zorder=3)
+        ax.hlines(mean_v, i - 0.20, i + 0.20, color=color, linewidth=2.6, zorder=5)
+        ax.annotate(
+            f"{mean_v:.3f}",
+            xy=(i, hi_v),
+            xytext=(0, 7),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=8.5,
+            fontweight="bold",
+            color=color,
+        )
     ax.set_yscale("log")
-    ax.invert_xaxis()
-    ax.set_xlabel(r"In-distribution $\Delta_{\mathrm{ridge}}$ (better $\to$)")
-    ax.set_ylabel(r"Skewed-cov rel. error $\mathbb{E}[(f-\hat{y}_r)^2]/\mathbb{E}[\hat{y}_r^2]$")
-    ax.set_title("(C) Skewed covariance at matched ID loss")
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend(frameon=False)
+    if skew_vals_all:
+        ax.set_ylim(min(skew_vals_all) * 0.55, max(skew_vals_all) * 2.2)
+    ax.set_xlim(-0.55, len(optimizers) - 0.45)
+    ax.set_xticks(x_pos, [OPT_LABELS[o] for o in optimizers])
+    ax.set_ylabel(rel_err_lbl)
+    ax.set_title(r"(C) Skewed covariance $\lambda_i \propto 1/i^2$ (final 500K)")
 
-    fig.tight_layout()
+    # --- Row 2: OOD error vs ID Delta_ridge across training checkpoints for ALL 3 probes ---
+    q_key = f"query_scale_{query_traj_scale:.5g}_nv0.25"
+    i_key = f"input_scale_{input_traj_scale:.5g}_nv0.25"
+    q_lbl = _fmt_scale_tick(query_traj_scale)
+    i_lbl = _fmt_scale_tick(input_traj_scale)
+
+    _plot_ood_vs_id_panel(
+        axes[1, 0],
+        ood_records,
+        optimizers,
+        probe_key=q_key,
+        metric_field="rel_ridge_err_last",
+        title=rf"(D) Query scaling ($c={q_lbl}$) vs ID $\Delta_{{\mathrm{{ridge}}}}$",
+        ylabel=f"Query-scale rel. error on $x_K$",
+        annotate_trapped=True,
+    )
+    _plot_ood_vs_id_panel(
+        axes[1, 1],
+        ood_records,
+        optimizers,
+        probe_key=i_key,
+        metric_field="rel_ridge_err_all",
+        title=rf"(E) Input scaling ($c={i_lbl}$) vs ID $\Delta_{{\mathrm{{ridge}}}}$",
+        ylabel="Input-scale rel. error",
+        annotate_trapped=False,
+    )
+    _plot_ood_vs_id_panel(
+        axes[1, 2],
+        ood_records,
+        optimizers,
+        probe_key="skewed_cov_p2_nv0.25",
+        metric_field="rel_ridge_err_all",
+        title=r"(F) Skewed covariance vs ID $\Delta_{\mathrm{ridge}}$",
+        ylabel="Skewed-cov rel. error",
+        annotate_trapped=False,
+    )
+
+    # Single shared legend at top of figure
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    if handles:
+        from matplotlib.lines import Line2D
+
+        star_handle = Line2D(
+            [0],
+            [0],
+            marker="*",
+            color="none",
+            markerfacecolor="#444444",
+            markeredgecolor="white",
+            markersize=10,
+            label="Final 500K ckpt (Row 2)",
+        )
+        fig.legend(
+            handles + [star_handle],
+            labels + ["Final 500K ckpt (Row 2)"],
+            loc="upper center",
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=len(handles) + 1,
+            frameon=False,
+            fontsize=9.5,
+        )
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
     for ext in ("png", "pdf"):
-        fig.savefig(out_dir / f"fig3_q2_ood.{ext}", bbox_inches="tight")
+        fig.savefig(out_dir / f"fig3_q2_ood.{ext}", bbox_inches="tight", dpi=220)
+    plt.close(fig)
+
+    # Companion figure: OOD error vs ID Delta_ridge across key query & input scales
+    plot_q2_ood_vs_id_scales(ood_records, out_dir)
+
+
+def plot_q2_ood_vs_id_scales(ood_records: list[dict], out_dir: Path) -> None:
+    """Figure 3b: OOD error vs ID Delta_ridge across multiple query-scale and input-scale strengths."""
+    if not ood_records:
+        return
+    _setup_style()
+    optimizers = [o for o in ["sgd", "adam", "muon"] if any(r["optimizer"] == o for r in ood_records)]
+    if not optimizers:
+        return
+
+    available_probes: set[str] = set()
+    for r in ood_records:
+        available_probes.update(r.get("probes", {}).keys())
+
+    q_scales = [s for s in [1 / 16, 1 / 4, 4.0, 16.0] if f"query_scale_{s:.5g}_nv0.25" in available_probes]
+    i_scales = [s for s in [1 / 3, 1 / 2, 2.0, 3.0] if f"input_scale_{s:.5g}_nv0.25" in available_probes]
+    if not q_scales or not i_scales:
+        return
+
+    ncols = max(len(q_scales), len(i_scales))
+    fig, axes = plt.subplots(2, ncols, figsize=(4.0 * ncols, 7.6))
+    if ncols == 1:
+        axes = axes.reshape(2, 1)
+
+    for col in range(ncols):
+        if col < len(q_scales):
+            qs = q_scales[col]
+            _plot_ood_vs_id_panel(
+                axes[0, col],
+                ood_records,
+                optimizers,
+                probe_key=f"query_scale_{qs:.5g}_nv0.25",
+                metric_field="rel_ridge_err_last",
+                title=rf"Query scale $c = {_fmt_scale_tick(qs)}$",
+                ylabel="Rel. error on $x_K$" if col == 0 else "",
+                annotate_trapped=(col == 0),
+            )
+        else:
+            axes[0, col].axis("off")
+
+        if col < len(i_scales):
+            ins = i_scales[col]
+            _plot_ood_vs_id_panel(
+                axes[1, col],
+                ood_records,
+                optimizers,
+                probe_key=f"input_scale_{ins:.5g}_nv0.25",
+                metric_field="rel_ridge_err_all",
+                title=rf"Input scale $c = {_fmt_scale_tick(ins)}$",
+                ylabel="Rel. error (all pos.)" if col == 0 else "",
+                annotate_trapped=False,
+            )
+        else:
+            axes[1, col].axis("off")
+
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    if handles:
+        fig.legend(
+            handles,
+            labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=len(handles),
+            frameon=False,
+            fontsize=9.5,
+        )
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
+    for ext in ("png", "pdf"):
+        fig.savefig(out_dir / f"fig3b_q2_ood_vs_id_scales.{ext}", bbox_inches="tight", dpi=220)
     plt.close(fig)
 
 
@@ -752,6 +1333,122 @@ def write_markdown_report(
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _find_escape_step(history: list[dict], threshold: float = 0.50) -> float | None:
+    """Linearly interpolate the first training step where new_delta_ridge drops below threshold."""
+    pts = [(float(h["step"]), float(h["new_delta_ridge"])) for h in history if "new_delta_ridge" in h]
+    if len(pts) < 2:
+        return None
+    for i in range(len(pts) - 1):
+        s0, y0 = pts[i]
+        s1, y1 = pts[i + 1]
+        if y0 >= threshold and y1 <= threshold:
+            frac = (y0 - threshold) / (y0 - y1) if (y0 - y1) > 0 else 0.0
+            return float(s0 + frac * (s1 - s0))
+    return None
+
+
+def plot_saddle_escape_scaling(summaries: list[dict], out_dir: Path, escape_threshold: float = 0.50) -> dict:
+    """Figure 5: Saddle-point escape time vs task diversity M (t_escape ~ M^alpha for SGD)."""
+    _setup_style()
+    e1 = [s for s in summaries if s["run_id"].startswith("e1_")]
+    if not e1:
+        return {}
+
+    optimizers = [o for o in ["sgd", "adam", "muon"] if any(s["optimizer"] == o for s in e1)]
+    if not optimizers:
+        return {}
+
+    escape_data: dict[str, dict[int, list[float]]] = {o: defaultdict(list) for o in optimizers}
+    for s in e1:
+        m = s.get("num_tasks")
+        if m is None or int(m) < 256:
+            continue
+        hist = load_metrics_history(Path(s["_run_dir"]))
+        t_esc = _find_escape_step(hist, threshold=escape_threshold)
+        if t_esc is not None and t_esc > 0:
+            escape_data[s["optimizer"]][int(m)].append(t_esc)
+
+    if not any(escape_data[o] for o in optimizers):
+        return {}
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.3))
+    fit_summary: dict[str, dict] = {}
+
+    # Panel A: Log-log scaling of t_escape vs M across optimizers
+    ax = axes[0]
+    for opt in optimizers:
+        by_m = escape_data[opt]
+        if not by_m:
+            continue
+        ms = sorted(by_m.keys())
+        means = [float(np.mean(by_m[m])) for m in ms]
+        lows = [float(np.min(by_m[m])) for m in ms]
+        highs = [float(np.max(by_m[m])) for m in ms]
+        color = OPT_COLORS[opt]
+        label = OPT_LABELS[opt]
+
+        if len(ms) >= 3:
+            lx = np.log2(np.asarray(ms, dtype=np.float64))
+            ly = np.log2(np.asarray(means, dtype=np.float64))
+            slope, intercept = np.polyfit(lx, ly, 1)
+            pred = slope * lx + intercept
+            ss_res = float(np.sum((ly - pred) ** 2))
+            ss_tot = float(np.sum((ly - np.mean(ly)) ** 2))
+            r2 = 1.0 - ss_res / max(ss_tot, 1e-12)
+            fit_summary[opt] = {"exponent_alpha": float(slope), "r2": float(r2), "ms": ms, "mean_escape_steps": means}
+            label = rf"{OPT_LABELS[opt]} ($\propto M^{{{slope:.2f}}},\, R^2={r2:.2f}$)"
+            xs_fit = np.geomspace(min(ms), max(ms), 50)
+            ys_fit = 2.0 ** (slope * np.log2(xs_fit) + intercept)
+            ax.plot(xs_fit, ys_fit, linestyle="--", color=color, alpha=0.65, linewidth=1.3)
+
+        ax.plot(ms, means, color=color, marker=OPT_MARKERS[opt], markersize=5.5, linestyle="none", label=label)
+        if any(len(by_m[m]) > 1 for m in ms):
+            ax.vlines(ms, lows, highs, color=color, alpha=0.5, linewidth=1.6)
+
+    ax.set_xscale("log", base=2)
+    ax.set_yscale("log")
+    ax.set_xlabel(r"Task diversity $M$")
+    ax.set_ylabel(rf"Saddle-escape step $t_{{\mathrm{{escape}}}}$ ($\Delta_{{\mathrm{{ridge}}}} < {escape_threshold}$)")
+    ax.set_title(r"(A) Saddle-escape scaling law $t_{\mathrm{escape}}(M)$")
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(frameon=False, fontsize=8)
+
+    # Panel B: SGD learning curves across M (showing lengthening plateaus + M=inf trapped at 0.65)
+    ax = axes[1]
+    target_ms = [512, 2048, 8192, 32768, None]
+    cmap = plt.get_cmap("viridis")
+    sgd_s0 = [s for s in e1 if s["optimizer"] == "sgd" and int(s["seed"]) == 0]
+    plotted = 0
+    for idx, tm in enumerate(target_ms):
+        matches = [s for s in sgd_s0 if s.get("num_tasks") == tm]
+        if not matches:
+            continue
+        run_s = max(matches, key=lambda x: int(x["total_steps"]))
+        hist = load_metrics_history(Path(run_s["_run_dir"]))
+        pts = [(h["step"], h["new_delta_ridge"]) for h in hist if "new_delta_ridge" in h and h["step"] <= 500_000]
+        if not pts:
+            continue
+        xs, ys = zip(*pts)
+        color = "crimson" if tm is None else cmap(idx / max(len(target_ms) - 2, 1))
+        ls = "--" if tm is None else "-"
+        lbl = r"$M = \infty$ (trapped)" if tm is None else rf"$M = 2^{{{int(round(math.log2(tm)))}}}$ ({tm})"
+        ax.plot(xs, ys, color=color, linestyle=ls, linewidth=1.8, label=lbl)
+        plotted += 1
+    if plotted:
+        ax.axhline(escape_threshold, color="gray", linestyle=":", linewidth=1.0)
+        ax.set_yscale("log")
+        ax.set_xlabel("Training step")
+        ax.set_ylabel(r"New-task $\Delta_{\mathrm{ridge}}$ (log)")
+        ax.set_title("(B) SGD saddle plateaus grow with $M$ (seed 0)")
+        ax.legend(frameon=False, fontsize=8)
+
+    fig.tight_layout()
+    for ext in ("png", "pdf"):
+        fig.savefig(out_dir / f"fig5_saddle_escape.{ext}", bbox_inches="tight")
+    plt.close(fig)
+    return fit_summary
+
+
 def generate_all_outputs(exp_dir: Path, off_line_threshold: float = 0.05) -> dict:
     """Load experiment outputs, generate all 4 figures, thresholds.json, and report.md."""
     runs_dir = exp_dir / "runs"
@@ -773,10 +1470,19 @@ def generate_all_outputs(exp_dir: Path, off_line_threshold: float = 0.05) -> dic
     diag_path = exp_dir / "diagnostics_results.json"
     diag_records = json.loads(diag_path.read_text(encoding="utf-8")) if diag_path.exists() else []
 
+    stage3_plan_path = exp_dir / "stage3_plan.json"
+    stage3_plan = json.loads(stage3_plan_path.read_text(encoding="utf-8")) if stage3_plan_path.exists() else None
+
     plot_q1_thresholds(summaries, thresholds, plots_dir)
+    plot_q1_threshold_summary(thresholds, plots_dir, stage3_plan=stage3_plan)
     plot_q1_speed_controls(summaries, plots_dir)
     plot_q2_ood(ood_records, plots_dir)
     plot_mechanistic_diagnostics(diag_records, plots_dir)
+    saddle_fits = plot_saddle_escape_scaling(summaries, plots_dir)
+    if saddle_fits:
+        thresholds["_saddle_escape_scaling"] = saddle_fits
+        with (exp_dir / "thresholds.json").open("w", encoding="utf-8") as f:
+            json.dump(thresholds, f, indent=2)
     write_markdown_report(thresholds, ood_records, diag_records, exp_dir / "report.md")
     return thresholds
 

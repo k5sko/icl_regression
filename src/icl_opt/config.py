@@ -148,7 +148,8 @@ class PipelineConfig:
     # LR grids tuned once at M=inf, BS=256 in Stage 1 (Muon reuses Adam's best LR for aux params)
     sgd_lr_grid: list[float] = field(default_factory=lambda: [3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0])
     adam_lr_grid: list[float] = field(default_factory=lambda: [1e-4, 3e-4, 1e-3, 3e-3, 1e-2])
-    muon_lr_grid: list[float] = field(default_factory=lambda: [1e-3, 3e-3, 1e-2, 3e-2, 1e-1])
+    muon_lr_grid: list[float] = field(default_factory=lambda: [1e-4, 3e-4, 5e-4, 1e-3, 3e-3, 1e-2])
+    muon_aux_lr_override: float | None = None
     # Per revised proposal: SGD stays in comparison either way; flag thresholds if pilot Delta_ridge >= 0.03
     ridge_level_threshold: float = 0.03
     # Off-line filter: flag/set aside d_rel runs where min(Delta_ridge, Delta_dMMSE) > threshold
