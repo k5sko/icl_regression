@@ -7,14 +7,12 @@ Reads escape/histories.csv (from scripts/pull_histories.py) and writes:
 Escape at threshold f = first step where seen-task loss has fallen a fraction f of the way
 from its step-0 (~predict-0) value to its best value, linearly interpolated between evals.
 Runs that cross within the first eval interval are flagged (step is only an upper bound).
-Only evals at steps <= --max-step (default 500K) are used; later steps of 1M runs are ignored.
 
     python scripts/plot_escape.py
 """
 
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 
 import matplotlib
@@ -30,10 +28,8 @@ FRACS = {0.1: ("o", "#1b9e77", "10% of the way down"),
          0.5: ("^", "#7570b3", "50% of the way down")}
 
 
-def load(max_step: int | None) -> pd.DataFrame:
+def load() -> pd.DataFrame:
     h = pd.read_csv(DIR / "histories.csv").dropna(subset=["step", "seen_loss"])
-    if max_step is not None:
-        h = h[h["step"] <= max_step]
     h["created"] = pd.to_datetime(h["created"])
     # Some M values have duplicate finished runs from an earlier launch: keep the latest.
     h = h[h["created"] == h.groupby("run_name")["created"].transform("max")]
@@ -57,10 +53,7 @@ def escape_step(s: pd.DataFrame, frac: float) -> tuple[float, bool]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--max-step", type=int, default=500_000, help="Ignore evals after this step (0 = use all).")
-    args = ap.parse_args()
-    h = load(args.max_step or None)
+    h = load()
     rows = []
     for (opt, m), s in h.groupby(["optimizer", "M"]):
         for f in FRACS:

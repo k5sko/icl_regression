@@ -151,15 +151,8 @@ class PipelineConfig:
     muon_lr_grid: list[float] = field(default_factory=lambda: [1e-3, 3e-3, 1e-2, 3e-2, 1e-1])
     # Per revised proposal: SGD stays in comparison either way; flag thresholds if pilot Delta_ridge >= 0.03
     ridge_level_threshold: float = 0.03
-    # Off-line filter used by Stage 3 when picking seed windows: min(Delta_ridge, Delta_dMMSE) > threshold
+    # Off-line filter: flag/set aside d_rel runs where min(Delta_ridge, Delta_dMMSE) > threshold
     off_line_threshold: float = 0.05
-    # Stage 6 analysis budgets: M* compares new-task Delta_ridge at mstar_low_step vs mstar_high_step, read
-    # from each run's eval history; evals after mstar_high_step are ignored (training lengths are unchanged).
-    mstar_low_step: int = 250_000
-    mstar_high_step: int = 500_000
-    # Stage 6 off-line filter for M_{1/2}: set aside runs whose squared distance from the ridge-dMMSE line
-    # exceeds this fraction of the line's squared length (models between ridge and dMMSE ~0; predict-zero >> 1)
-    off_line_frac: float = 0.5
     # If True, run all seeds on the entire 17-point grid; if False (proposal default), seeds 1..4 focus on thresholds + M=inf
     full_multiseed: bool = False
     # Number of neighboring M grid points on each side of detected M* and M_{1/2} for seeds 1..4

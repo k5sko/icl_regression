@@ -12,15 +12,7 @@ from icl_opt.config import ModelConfig, OptimizerConfig, PipelineConfig, TaskCon
 from icl_opt.data import generate_task_pool, sample_batch, sample_ood_batch
 from icl_opt.diagnostics import compute_activation_diagnostics, compute_weight_diagnostics
 from icl_opt.estimators import dmmse_predictions, ridge_predictions
-from icl_opt.metrics import (
-    compute_d_rel,
-    estimate_m_half,
-    estimate_m_star,
-    is_far_from_both,
-    is_off_line,
-    normalized_mse,
-    off_line_fraction,
-)
+from icl_opt.metrics import compute_d_rel, estimate_m_half, estimate_m_star, is_far_from_both, normalized_mse
 from icl_opt.model import InContextRegressionGPT2
 from icl_opt.optimizers import (
     build_optimizer,
@@ -154,16 +146,6 @@ def test_d_rel_projection_and_threshold_interpolation() -> None:
     assert m_half_filt["log2_m_half"] is not None
     assert math.isclose(m_half_filt["log2_m_half"], 11.0, rel_tol=1e-6)
 
-    # Off-line fraction: a model halfway between ridge and dMMSE (on the line) is ~0 and is kept,
-    # even though it is > 0.05 from both; perpendicular error is recovered exactly.
-    D = 0.18
-    assert math.isclose(off_line_fraction(0.25 * D, 0.25 * D, D), 0.0, abs_tol=1e-12)
-    assert math.isclose(off_line_fraction(0.25 * D + 0.03, 0.25 * D + 0.03, D), 0.03 / D, rel_tol=1e-9)
-    assert is_off_line(0.089, 0.093, 0.1825) is False  # seed-0 Adam M=128 at 500K (transition run)
-    assert is_far_from_both(0.089, 0.093, threshold=0.05) is True  # old filter dropped it
-    assert is_off_line(0.65, 0.60, 0.12) is True  # predict-zero-like model
-    assert is_off_line(None, 0.1, 0.1) is True
-
 
 def test_ood_skewed_covariance_norm_preservation() -> None:
     gen = torch.Generator().manual_seed(7)
@@ -225,8 +207,6 @@ def test_end_to_end_mini_pipeline(tmp_path: Path) -> None:
             workers_per_gpu=2,
             use_compile=False,
             wandb_project=None,
-            mstar_low_step=4,
-            mstar_high_step=8,
         )
         run_pipeline(pcfg, stages=[1, 2, 3, 4, 5, 6])
     finally:
@@ -256,8 +236,6 @@ def test_end_to_end_mini_pipeline(tmp_path: Path) -> None:
 
     thresholds = json.loads((exp_dir / "thresholds.json").read_text(encoding="utf-8"))
     assert "_raventos_check_adam" in thresholds
-    assert thresholds["_budgets"] == {"low_step": 4, "high_step": 8, "off_line_frac": 0.5}
-    assert "0" in thresholds["adam"]["m_star_per_seed"]  # read from metrics.jsonl at steps 4 and 8
 
     ood = json.loads((exp_dir / "ood_results.json").read_text(encoding="utf-8"))
     assert len(ood) >= 6
