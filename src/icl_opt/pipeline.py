@@ -11,6 +11,9 @@ Stages:
   4 (eval_ood):       E2 OOD probes (squared gap to ridge / ridge mean squared prediction) on M=inf checkpoints.
   5 (diagnostics):    Mechanistic probes (weight spectra, readout cap, hidden eRank, head asymmetry).
   6 (plot):           Generate NeurIPS-style figures, thresholds.json, report.md, and W&B Results Artifact.
+                      Analysis uses only evals up to --mstar-steps HIGH (default 500K): M* compares new-task
+                      Delta_ridge at LOW vs HIGH (default 250K vs 500K); later steps of longer runs are ignored.
+                      Training (Stages 1-3) is unchanged.
 """
 
 from __future__ import annotations
@@ -697,7 +700,9 @@ def stage5_diagnostics(pcfg: PipelineConfig, exp_dir: Path) -> list[dict]:
 def stage6_plot_and_sync(pcfg: PipelineConfig, exp_dir: Path) -> dict:
     """Generate plots + report.md, upload plots & results artifact to W&B, optionally sync to S3."""
     print(f"\n=== [stage6_plot] Generating figures and report in {exp_dir} ===", flush=True)
-    thresholds = generate_all_outputs(exp_dir, off_line_threshold=pcfg.off_line_threshold)
+    thresholds = generate_all_outputs(
+        exp_dir, low_step=pcfg.mstar_low_step, high_step=pcfg.mstar_high_step, off_line_frac=pcfg.off_line_frac
+    )
 
     if pcfg.wandb_project and os.environ.get("WANDB_MODE", "") != "disabled":
         try:
@@ -822,6 +827,20 @@ def main() -> None:
     parser.add_argument("--no-wandb", action="store_true")
     parser.add_argument("--s3-uri", type=str, default=None, help="Optional s3://bucket/prefix sync at finish.")
     parser.add_argument(
+        "--mstar-steps",
+        type=int,
+        nargs=2,
+        default=[250_000, 500_000],
+        metavar=("LOW", "HIGH"),
+        help="Stage 6: budgets compared for M* (M_{1/2} read at both); evals after HIGH are ignored.",
+    )
+    parser.add_argument(
+        "--off-line-frac",
+        type=float,
+        default=0.5,
+        help="Stage 6: set aside runs whose squared distance from the ridge-dMMSE line exceeds this fraction.",
+    )
+    parser.add_argument(
         "--stages",
         type=int,
         nargs="+",
@@ -850,6 +869,9 @@ def main() -> None:
         wandb_project=None if args.no_wandb else args.wandb_project,
         wandb_entity=args.wandb_entity,
         s3_uri=args.s3_uri,
+        mstar_low_step=args.mstar_steps[0],
+        mstar_high_step=args.mstar_steps[1],
+        off_line_frac=args.off_line_frac,
     )
     run_pipeline(pcfg, stages=args.stages)
 

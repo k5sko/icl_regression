@@ -14,7 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from icl_opt.metrics import estimate_m_half, estimate_m_star, is_far_from_both
+from icl_opt.metrics import estimate_m_half, estimate_m_star, extract_snapshot_at_step, is_off_line
 
 OPT_COLORS = {"sgd": "#1f77b4", "adam": "#ff7f0e", "muon": "#2ca02c"}
 OPT_LABELS = {"sgd": "SGD+Mom", "adam": "Adam", "muon": "Muon"}
@@ -63,122 +63,100 @@ def load_metrics_history(run_dir: Path) -> list[dict]:
     return rows
 
 
-def _extract_e1_tables(summaries: list[dict]) -> tuple[dict, dict, dict]:
-    """Build per-(opt, seed) lookup dicts for 500K readings, 1M readings, and long (500K->1M) runs."""
-    e1 = [
-        s
-        for s in summaries
-        if s["run_id"].startswith("e1_") and s.get("num_tasks") is not None
-    ]
-    max_steps = max((int(s["total_steps"]) for s in e1), default=0)
-    # Identify 1M-step runs (those whose total_steps == max_steps and have a mid_step reading)
-    by_500k: dict[tuple[str, int], dict[int, dict]] = defaultdict(dict)
-    by_1m: dict[tuple[str, int], dict[int, dict]] = defaultdict(dict)
-    long_runs: dict[tuple[str, int], dict[int, dict]] = defaultdict(dict)
+def _e1_finite_summaries(summaries: list[dict]) -> list[dict]:
+    return [s for s in summaries if s["run_id"].startswith("e1_") and s.get("num_tasks") is not None]
 
-    for s in e1:
-        opt = s["optimizer"]
-        seed = int(s["seed"])
-        m = int(s["num_tasks"])
-        is_long = (int(s["total_steps"]) == max_steps) and (s.get("mid_new_delta_ridge") is not None) and (
-            max_steps > 0
-        )
-        if is_long and any(int(x["total_steps"]) < max_steps for x in e1):
-            long_runs[(opt, seed)][m] = s
-            by_500k[(opt, seed)][m] = {
-                "new_delta_ridge": s["mid_new_delta_ridge"],
-                "seen_d_rel": s.get("mid_seen_d_rel"),
-                "seen_delta_ridge": s.get("mid_seen_delta_ridge"),
-                "seen_delta_dmmse": s.get("mid_seen_delta_dmmse"),
-                "source": s,
-            }
-            by_1m[(opt, seed)][m] = {
-                "new_delta_ridge": s["final_new_delta_ridge"],
-                "seen_d_rel": s.get("final_seen_d_rel"),
-                "seen_delta_ridge": s.get("final_seen_delta_ridge"),
-                "seen_delta_dmmse": s.get("final_seen_delta_dmmse"),
-                "source": s,
-            }
-        else:
-            # Handle case where all E1 runs have same length or this is a 500K-only run
-            if s.get("mid_new_delta_ridge") is not None and int(s["total_steps"]) == max_steps:
-                long_runs[(opt, seed)][m] = s
-                by_1m[(opt, seed)][m] = {
-                    "new_delta_ridge": s["final_new_delta_ridge"],
-                    "seen_d_rel": s.get("final_seen_d_rel"),
-                    "seen_delta_ridge": s.get("final_seen_delta_ridge"),
-                    "seen_delta_dmmse": s.get("final_seen_delta_dmmse"),
-                    "source": s,
-                }
-            if m not in by_500k[(opt, seed)]:
-                by_500k[(opt, seed)][m] = {
-                    "new_delta_ridge": s["final_new_delta_ridge"],
-                    "seen_d_rel": s.get("final_seen_d_rel"),
-                    "seen_delta_ridge": s.get("final_seen_delta_ridge"),
-                    "seen_delta_dmmse": s.get("final_seen_delta_dmmse"),
-                    "source": s,
-                }
 
-    return by_500k, by_1m, long_runs
+def _reading(rec: dict | None) -> dict | None:
+    if rec is None:
+        return None
+    keys = ["new_delta_ridge", "seen_d_rel", "seen_delta_ridge", "seen_delta_dmmse", "seen_delta_r_d"]
+    return {k: (float(rec[k]) if rec.get(k) is not None else None) for k in keys} | {"step": int(rec["step"])}
+
+
+def build_threshold_tables(
+    summaries: list[dict],
+    low_step: int = 250_000,
+    high_step: int = 500_000,
+) -> tuple[dict, dict]:
+    """Per-(opt, seed) readings {M: reading} at two training budgets, from each run's metrics.jsonl.
+
+    Any run that reached a step contributes its eval at that step, so with a constant learning rate
+    and fixed warmup a 1M-step run and a 500K-step run give the same kind of reading at 250K/500K.
+    If several runs share (opt, seed, M), the longest is used. Falls back to the summary's
+    mid_*/final_* snapshot when a run directory has no metrics.jsonl and the step matches.
+    """
+    by_low: dict[tuple[str, int], dict[int, dict]] = defaultdict(dict)
+    by_high: dict[tuple[str, int], dict[int, dict]] = defaultdict(dict)
+    chosen: dict[tuple[str, int, int], int] = {}
+    for s in sorted(_e1_finite_summaries(summaries), key=lambda s: int(s["total_steps"])):
+        key = (s["optimizer"], int(s["seed"]), int(s["num_tasks"]))
+        if chosen.get(key, -1) > int(s["total_steps"]):
+            continue
+        chosen[key] = int(s["total_steps"])
+        hist = load_metrics_history(Path(s["_run_dir"])) if s.get("_run_dir") else []
+        for step, table in ((low_step, by_low), (high_step, by_high)):
+            rec = extract_snapshot_at_step(hist, step) if hist else None
+            if rec is None:
+                for prefix in ("mid_", "final_"):
+                    if s.get(f"{prefix}step") is not None and int(s[f"{prefix}step"]) == step:
+                        rec = {"step": step, **{k[len(prefix):]: v for k, v in s.items() if k.startswith(prefix)}}
+                        break
+            r = _reading(rec)
+            if r is not None and r.get("new_delta_ridge") is not None:
+                table[(key[0], key[1])][key[2]] = r
+    return by_low, by_high
 
 
 def compute_thresholds_by_optimizer_and_seed(
     summaries: list[dict],
     tuned: dict | None = None,
-    off_line_threshold: float = 0.05,
+    low_step: int = 250_000,
+    high_step: int = 500_000,
+    off_line_frac: float = 0.5,
 ) -> dict[str, dict]:
-    """Compute M* (500K->1M), M_{1/2} at 500K, M_{1/2} at 1M, and optional Raventós check."""
-    by_500k, by_1m, long_runs = _extract_e1_tables(summaries)
-    optimizers = sorted({opt for opt, _ in (set(by_500k.keys()) | set(long_runs.keys()))})
+    """M* (low_step -> high_step), M_{1/2} at both budgets, per seed, plus the optional Raventós check."""
+    by_low, by_high = build_threshold_tables(summaries, low_step, high_step)
+    keys = set(by_low) | set(by_high)
+    optimizers = sorted({opt for opt, _ in keys})
+
+    def _m_half(table: dict[int, dict]) -> dict | None:
+        ms = sorted(m for m, r in table.items() if r.get("seen_d_rel") is not None)
+        if len(ms) < 2:
+            return None
+        return estimate_m_half(
+            ms,
+            [table[m]["seen_d_rel"] for m in ms],
+            far_from_both_flags=[
+                is_off_line(
+                    table[m].get("seen_delta_ridge"),
+                    table[m].get("seen_delta_dmmse"),
+                    table[m].get("seen_delta_r_d"),
+                    max_frac=off_line_frac,
+                )
+                for m in ms
+            ],
+        )
 
     results: dict[str, dict] = {}
     for opt in optimizers:
-        seeds = sorted({seed for o, seed in (set(by_500k.keys()) | set(long_runs.keys())) if o == opt})
+        seeds = sorted({seed for o, seed in keys if o == opt})
         m_star_per_seed: dict[int, dict] = {}
-        m_half_500k_per_seed: dict[int, dict] = {}
-        m_half_1m_per_seed: dict[int, dict] = {}
-
+        m_half_low_per_seed: dict[int, dict] = {}
+        m_half_high_per_seed: dict[int, dict] = {}
         for seed in seeds:
-            lr_map = long_runs.get((opt, seed), {})
-            ms_long = sorted(lr_map.keys())
-            if len(ms_long) >= 2:
+            lo, hi = by_low.get((opt, seed), {}), by_high.get((opt, seed), {})
+            common = sorted(set(lo) & set(hi))
+            if len(common) >= 2:
                 m_star_per_seed[seed] = estimate_m_star(
-                    ms_long,
-                    [lr_map[m]["mid_new_delta_ridge"] for m in ms_long],
-                    [lr_map[m]["final_new_delta_ridge"] for m in ms_long],
+                    common,
+                    [lo[m]["new_delta_ridge"] for m in common],
+                    [hi[m]["new_delta_ridge"] for m in common],
                 )
-
-            map_500k = by_500k.get((opt, seed), {})
-            ms_500k = sorted(map_500k.keys())
-            if len(ms_500k) >= 2:
-                m_half_500k_per_seed[seed] = estimate_m_half(
-                    ms_500k,
-                    [float(map_500k[m].get("seen_d_rel", float("nan"))) for m in ms_500k],
-                    far_from_both_flags=[
-                        is_far_from_both(
-                            map_500k[m].get("seen_delta_ridge"),
-                            map_500k[m].get("seen_delta_dmmse"),
-                            threshold=off_line_threshold,
-                        )
-                        for m in ms_500k
-                    ],
-                )
-
-            map_1m = by_1m.get((opt, seed), {})
-            ms_1m = sorted(map_1m.keys())
-            if len(ms_1m) >= 2:
-                m_half_1m_per_seed[seed] = estimate_m_half(
-                    ms_1m,
-                    [float(map_1m[m].get("seen_d_rel", float("nan"))) for m in ms_1m],
-                    far_from_both_flags=[
-                        is_far_from_both(
-                            map_1m[m].get("seen_delta_ridge"),
-                            map_1m[m].get("seen_delta_dmmse"),
-                            threshold=off_line_threshold,
-                        )
-                        for m in ms_1m
-                    ],
-                )
+            for table, out in ((lo, m_half_low_per_seed), (hi, m_half_high_per_seed)):
+                mh = _m_half(table)
+                if mh is not None:
+                    out[seed] = mh
 
         def _agg(per_seed: dict[int, dict], key: str) -> tuple[float | None, float | None, float | None]:
             vals = [v[key] for v in per_seed.values() if v.get(key) is not None]
@@ -187,29 +165,28 @@ def compute_thresholds_by_optimizer_and_seed(
             return float(np.mean(vals)), float(np.min(vals)), float(np.max(vals))
 
         ms_mean, ms_min, ms_max = _agg(m_star_per_seed, "log2_m_star")
-        mh5_mean, mh5_min, mh5_max = _agg(m_half_500k_per_seed, "log2_m_half")
-        mh1_mean, mh1_min, mh1_max = _agg(m_half_1m_per_seed, "log2_m_half")
-        flagged = bool((tuned or {}).get(opt, {}).get("threshold_flagged", False))
-        pilot_dr = (tuned or {}).get(opt, {}).get("pilot_delta_ridge")
-
+        ml_mean, ml_min, ml_max = _agg(m_half_low_per_seed, "log2_m_half")
+        mh_mean, mh_min, mh_max = _agg(m_half_high_per_seed, "log2_m_half")
         results[opt] = {
-            "threshold_flagged": flagged,
-            "pilot_delta_ridge": pilot_dr,
+            "threshold_flagged": bool((tuned or {}).get(opt, {}).get("threshold_flagged", False)),
+            "pilot_delta_ridge": (tuned or {}).get(opt, {}).get("pilot_delta_ridge"),
             "m_star_per_seed": m_star_per_seed,
-            "m_half_500k_per_seed": m_half_500k_per_seed,
-            "m_half_1m_per_seed": m_half_1m_per_seed,
+            "m_half_low_per_seed": m_half_low_per_seed,
+            "m_half_high_per_seed": m_half_high_per_seed,
             "log2_m_star_mean": ms_mean,
             "log2_m_star_min": ms_min,
             "log2_m_star_max": ms_max,
-            "log2_m_half_500k_mean": mh5_mean,
-            "log2_m_half_500k_min": mh5_min,
-            "log2_m_half_500k_max": mh5_max,
-            "log2_m_half_1m_mean": mh1_mean,
-            "log2_m_half_1m_min": mh1_min,
-            "log2_m_half_1m_max": mh1_max,
+            "log2_m_half_low_mean": ml_mean,
+            "log2_m_half_low_min": ml_min,
+            "log2_m_half_low_max": ml_max,
+            "log2_m_half_high_mean": mh_mean,
+            "log2_m_half_high_min": mh_min,
+            "log2_m_half_high_max": mh_max,
         }
 
-    # Optional Raventós et al. [2] replication check (Adam, triangle LR, BS 256 vs 512)
+    results["_budgets"] = {"low_step": low_step, "high_step": high_step, "off_line_frac": off_line_frac}
+
+    # Optional Raventós et al. [2] replication check (Adam, triangle LR, BS 256 vs 512): unchanged
     rav = [s for s in summaries if s["run_id"].startswith("ravcheck_") and s.get("num_tasks") is not None]
     if rav:
         r256 = {int(s["num_tasks"]): s["final_new_delta_ridge"] for s in rav if int(s["batch_size"]) == 256}
@@ -225,141 +202,100 @@ def compute_thresholds_by_optimizer_and_seed(
     return results
 
 
-def plot_q1_thresholds(summaries: list[dict], thresholds: dict[str, dict], out_dir: Path) -> None:
-    """Figure 1: M* crossover (500K vs 1M), d_rel & M_{1/2} (500K & 1M), and seed-spread comparison."""
+def _k(step: int) -> str:
+    return f"{step // 1_000_000}M" if step % 1_000_000 == 0 else f"{step // 1000}K"
+
+
+def plot_q1_thresholds(
+    summaries: list[dict],
+    thresholds: dict[str, dict],
+    out_dir: Path,
+    low_step: int = 250_000,
+    high_step: int = 500_000,
+) -> None:
+    """Figure 1: M* crossover (low vs high budget), d_rel & M_{1/2} at both budgets, seed spread."""
     _setup_style()
-    by_500k, by_1m, long_runs = _extract_e1_tables(summaries)
+    by_low, by_high = build_threshold_tables(summaries, low_step, high_step)
     optimizers = [o for o in ["sgd", "adam", "muon"] if o in thresholds]
     if not optimizers:
         return
+    lo_l, hi_l = _k(low_step), _k(high_step)
+
+    def _series(table: dict, opt: str, fn) -> tuple[list[float], list[float], list[float], list[float], bool]:
+        by_m: dict[int, list[float]] = defaultdict(list)
+        for (o, _), m_map in table.items():
+            if o != opt:
+                continue
+            for m, v in fn(m_map).items():
+                if v is not None and not math.isnan(v):
+                    by_m[m].append(float(v))
+        ms = sorted(by_m)
+        return ([math.log2(m) for m in ms], [float(np.mean(by_m[m])) for m in ms],
+                [float(np.min(by_m[m])) for m in ms], [float(np.max(by_m[m])) for m in ms],
+                any(len(by_m[m]) > 1 for m in ms))
 
     fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.3))
 
-    # Panel A: New-task Delta_ridge at 500K (solid) vs 1M (dashed) across M* grid
+    # Panel A: s(M) = Delta_ridge(high) - Delta_ridge(low) on new tasks, per seed then averaged
     ax = axes[0]
     for opt in optimizers:
-        color = OPT_COLORS[opt]
-        for label_suf, ls, alpha, key in [
-            ("500K", "-", 1.0, "mid_new_delta_ridge"),
-            ("1M", "--", 0.78, "final_new_delta_ridge"),
-        ]:
-            by_m: dict[int, list[float]] = defaultdict(list)
-            for (o, _), lr_map in long_runs.items():
-                if o != opt:
-                    continue
-                for m, s in lr_map.items():
-                    if s.get(key) is not None:
-                        by_m[m].append(float(s[key]))
-            if not by_m:
-                continue
-            ms = sorted(by_m.keys())
-            xs = [math.log2(m) for m in ms]
-            means = [float(np.mean(by_m[m])) for m in ms]
-            lows = [float(np.min(by_m[m])) for m in ms]
-            highs = [float(np.max(by_m[m])) for m in ms]
-            ax.plot(
-                xs,
-                means,
-                linestyle=ls,
-                marker=OPT_MARKERS[opt],
-                markersize=4,
-                color=color,
-                alpha=alpha,
-                label=f"{OPT_LABELS[opt]} {label_suf}",
-            )
-            if any(len(by_m[m]) > 1 for m in ms):
-                ax.fill_between(xs, lows, highs, color=color, alpha=0.12)
-    ax.set_yscale("log")
+        diff_tables = {}
+        for key in set(by_low) & set(by_high):
+            if key[0] == opt:
+                lo, hi = by_low[key], by_high[key]
+                diff_tables[key] = {m: hi[m]["new_delta_ridge"] - lo[m]["new_delta_ridge"] for m in set(lo) & set(hi)}
+        xs, means, lows, highs, spread = _series(diff_tables, opt, lambda mm: mm)
+        if not xs:
+            continue
+        ax.plot(xs, means, marker=OPT_MARKERS[opt], markersize=4, color=OPT_COLORS[opt], label=OPT_LABELS[opt])
+        if spread:
+            ax.fill_between(xs, lows, highs, color=OPT_COLORS[opt], alpha=0.14)
+    ax.axhline(0.0, color="black", linewidth=0.8)
+    ax.set_yscale("symlog", linthresh=1e-3)
     ax.set_xlabel(r"Task diversity $\log_2 M$")
-    ax.set_ylabel(r"New-task $\Delta_{\mathrm{ridge}}$ (log)")
-    ax.set_title(r"(A) Crossover $M^*$ (500K vs 1M steps, BS 256)")
+    ax.set_ylabel(rf"$\Delta_{{\mathrm{{ridge}}}}^{{\mathrm{{new}}}}$({hi_l}) $-$ ({lo_l})  ($>0$: toward dMMSE)")
+    ax.set_title(rf"(A) Crossover $M^*$ ({lo_l} vs {hi_l} steps, BS 256)")
     if ax.get_legend_handles_labels()[0]:
-        ax.legend(ncol=1, frameon=False)
+        ax.legend(frameon=False)
 
-    # Panel B: Seen-task d_rel vs log2(M) at 500K (solid) and 1M (dashed)
+    # Panel B: seen-task d_rel at low (dashed) and high (solid) budgets
     ax = axes[1]
     for opt in optimizers:
-        color = OPT_COLORS[opt]
-        for table, ls, suf in [(by_500k, "-", "500K"), (by_1m, "--", "1M")]:
-            by_m = defaultdict(list)
-            for (o, _), m_map in table.items():
-                if o != opt:
-                    continue
-                for m, rec in m_map.items():
-                    val = rec.get("seen_d_rel")
-                    if val is not None and not math.isnan(val):
-                        by_m[m].append(float(val))
-            if not by_m:
+        for table, ls, suf, alpha in ((by_low, "--", lo_l, 0.6), (by_high, "-", hi_l, 1.0)):
+            xs, means, lows, highs, spread = _series(table, opt, lambda mm: {m: r.get("seen_d_rel") for m, r in mm.items()})
+            if not xs:
                 continue
-            ms = sorted(by_m.keys())
-            xs = [math.log2(m) for m in ms]
-            means = [float(np.mean(by_m[m])) for m in ms]
-            lows = [float(np.min(by_m[m])) for m in ms]
-            highs = [float(np.max(by_m[m])) for m in ms]
-            ax.plot(
-                xs,
-                means,
-                linestyle=ls,
-                marker=OPT_MARKERS[opt],
-                markersize=4,
-                color=color,
-                label=f"{OPT_LABELS[opt]} {suf}",
-            )
-            if any(len(by_m[m]) > 1 for m in ms):
-                ax.fill_between(xs, lows, highs, color=color, alpha=0.14)
+            ax.plot(xs, means, linestyle=ls, marker=OPT_MARKERS[opt], markersize=4, color=OPT_COLORS[opt],
+                    alpha=alpha, label=f"{OPT_LABELS[opt]} {suf}")
+            if spread:
+                ax.fill_between(xs, lows, highs, color=OPT_COLORS[opt], alpha=0.12)
     ax.axhline(0.5, color="black", linestyle=":", linewidth=1.0, label=r"$d_{\mathrm{rel}} = 1/2$")
     ax.set_ylim(-0.05, 1.05)
     ax.set_xlabel(r"Task diversity $\log_2 M$")
     ax.set_ylabel(r"Relative distance $d_{\mathrm{rel}}$ (0=ridge, 1=dMMSE)")
-    ax.set_title(r"(B) Relative distance & $M_{1/2}$ (500K vs 1M)")
+    ax.set_title(rf"(B) Relative distance & $M_{{1/2}}$ ({lo_l} vs {hi_l})")
     if ax.get_legend_handles_labels()[0]:
         ax.legend(frameon=False, fontsize=7.5)
 
-    # Panel C: Seed-level comparison of M*, M_{1/2}(500K), and M_{1/2}(1M)
+    # Panel C: per-seed thresholds
     ax = axes[2]
-    x_positions = np.arange(len(optimizers))
     for i, opt in enumerate(optimizers):
         info = thresholds.get(opt, {})
         color = OPT_COLORS[opt]
-        ms_pts = [v["log2_m_star"] for v in info.get("m_star_per_seed", {}).values() if v.get("log2_m_star") is not None]
-        mh5_pts = [
-            v["log2_m_half"] for v in info.get("m_half_500k_per_seed", {}).values() if v.get("log2_m_half") is not None
+        groups = [
+            ("m_star_per_seed", "log2_m_star", -0.18, dict(color=color, marker="o"), "-", r"$M^*$"),
+            ("m_half_low_per_seed", "log2_m_half", 0.0,
+             dict(facecolors="none", edgecolors=color, marker="D", linewidths=1.5), "--", rf"$M_{{1/2}}$ ({lo_l})"),
+            ("m_half_high_per_seed", "log2_m_half", 0.18, dict(color=color, marker="^", alpha=0.75), ":",
+             rf"$M_{{1/2}}$ ({hi_l})"),
         ]
-        mh1_pts = [
-            v["log2_m_half"] for v in info.get("m_half_1m_per_seed", {}).values() if v.get("log2_m_half") is not None
-        ]
-        if ms_pts:
-            ax.scatter([i - 0.18] * len(ms_pts), ms_pts, color=color, marker="o", s=42, label=r"$M^*$" if i == 0 else None)
-            ax.plot([i - 0.18, i - 0.18], [min(ms_pts), max(ms_pts)], color=color, linewidth=2.0)
-        if mh5_pts:
-            ax.scatter(
-                [i] * len(mh5_pts),
-                mh5_pts,
-                facecolors="none",
-                edgecolors=color,
-                marker="D",
-                s=42,
-                linewidths=1.5,
-                label=r"$M_{1/2}$ (500K)" if i == 0 else None,
-            )
-            ax.plot([i, i], [min(mh5_pts), max(mh5_pts)], color=color, linestyle="--", linewidth=1.8)
-        if mh1_pts:
-            ax.scatter(
-                [i + 0.18] * len(mh1_pts),
-                mh1_pts,
-                color=color,
-                marker="^",
-                s=42,
-                alpha=0.75,
-                label=r"$M_{1/2}$ (1M)" if i == 0 else None,
-            )
-            ax.plot([i + 0.18, i + 0.18], [min(mh1_pts), max(mh1_pts)], color=color, linestyle=":", linewidth=1.8)
-
-    labels = [
-        f"{OPT_LABELS[o]}*" if thresholds.get(o, {}).get("threshold_flagged") else OPT_LABELS[o]
-        for o in optimizers
-    ]
-    ax.set_xticks(x_positions, labels)
+        for per_key, val_key, dx, style, ls, lab in groups:
+            pts = [v[val_key] for v in info.get(per_key, {}).values() if v.get(val_key) is not None]
+            if pts:
+                ax.scatter([i + dx] * len(pts), pts, s=42, label=lab if i == 0 else None, **style)
+                ax.plot([i + dx, i + dx], [min(pts), max(pts)], color=color, linestyle=ls, linewidth=1.8)
+    labels = [f"{OPT_LABELS[o]}*" if thresholds.get(o, {}).get("threshold_flagged") else OPT_LABELS[o] for o in optimizers]
+    ax.set_xticks(np.arange(len(optimizers)), labels)
     ax.set_ylabel(r"Threshold $\log_2 M$")
     ax.set_title(r"(C) $M^*$ & $M_{1/2}$ across seeds (*=flagged)")
     if ax.get_legend_handles_labels()[0]:
@@ -371,8 +307,16 @@ def plot_q1_thresholds(summaries: list[dict], thresholds: dict[str, dict], out_d
     plt.close(fig)
 
 
-def plot_q1_speed_controls(summaries: list[dict], out_dir: Path) -> None:
-    """Figure 2: Speed-invariant trajectory plots (phase portrait, d_rel vs new-task loss, transient ridge depth)."""
+def plot_q1_speed_controls(summaries: list[dict], out_dir: Path, max_step: int | None = 500_000) -> None:
+    """Figure 2: Speed-invariant trajectory plots (phase portrait, d_rel vs new-task loss, transient ridge depth).
+
+    Only evals at steps <= max_step are used (None = whole run).
+    """
+
+    def _hist(s: dict) -> list[dict]:
+        h = load_metrics_history(Path(s["_run_dir"])) if s.get("_run_dir") else []
+        return [r for r in h if max_step is None or int(r["step"]) <= max_step]
+
     _setup_style()
     e1 = [
         s
@@ -396,7 +340,7 @@ def plot_q1_speed_controls(summaries: list[dict], out_dir: Path) -> None:
             continue
         # Prefer longest run if both 500K and 1M exist
         run_s = max(matches, key=lambda x: int(x["total_steps"]))
-        hist = load_metrics_history(Path(run_s["_run_dir"]))
+        hist = _hist(run_s)
         pts = [(h["seen_delta_ridge"], h["seen_delta_dmmse"]) for h in hist if "seen_delta_ridge" in h and h["step"] > 0]
         if not pts:
             continue
@@ -418,7 +362,7 @@ def plot_q1_speed_controls(summaries: list[dict], out_dir: Path) -> None:
         if not matches:
             continue
         run_s = max(matches, key=lambda x: int(x["total_steps"]))
-        hist = load_metrics_history(Path(run_s["_run_dir"]))
+        hist = _hist(run_s)
         pts = [(h["new_loss"], h["seen_d_rel"]) for h in hist if "seen_d_rel" in h and h["step"] > 0]
         if not pts:
             continue
@@ -439,7 +383,12 @@ def plot_q1_speed_controls(summaries: list[dict], out_dir: Path) -> None:
         color = OPT_COLORS[opt]
         by_m: dict[int, list[float]] = defaultdict(list)
         for s in e1:
-            if s["optimizer"] == opt and "min_new_delta_ridge" in s:
+            if s["optimizer"] != opt:
+                continue
+            vals = [float(r["new_delta_ridge"]) for r in _hist(s) if r.get("new_delta_ridge") is not None]
+            if vals:
+                by_m[int(s["num_tasks"])].append(min(vals))
+            elif "min_new_delta_ridge" in s and (max_step is None or int(s["total_steps"]) <= max_step):
                 by_m[int(s["num_tasks"])].append(float(s["min_new_delta_ridge"]))
         if not by_m:
             continue
@@ -643,12 +592,14 @@ def write_markdown_report(
     out_path: Path,
 ) -> None:
     """Write a concise results report matching the revised proposal's criteria."""
+    budgets = thresholds.get("_budgets", {})
+    lo_l, hi_l = _k(int(budgets.get("low_step", 250_000))), _k(int(budgets.get("high_step", 500_000)))
     lines = ["# CS 182 In-Context Regression Optimizer Study — Results Summary", ""]
-    lines.append("## Q1: Task-Diversity Thresholds ($M^*$, $M_{1/2}$ at 500K, and $M_{1/2}$ at 1M)")
+    lines.append(f"## Q1: Task-Diversity Thresholds ($M^*$ {lo_l}→{hi_l}, $M_{{1/2}}$ at {lo_l} and {hi_l})")
     lines.append("")
     lines.append(
-        "| Optimizer | Pilot $\\Delta_{\\mathrm{ridge}}$ | $\\log_2 M^*$ (500K→1M) | "
-        "$\\log_2 M_{1/2}$ (500K) | $\\log_2 M_{1/2}$ (1M) | Notes |"
+        f"| Optimizer | Pilot $\\Delta_{{\\mathrm{{ridge}}}}$ | $\\log_2 M^*$ ({lo_l}→{hi_l}) | "
+        f"$\\log_2 M_{{1/2}}$ ({lo_l}) | $\\log_2 M_{{1/2}}$ ({hi_l}) | Notes |"
     )
     lines.append("|---|---:|---:|---:|---:|---|")
 
@@ -663,8 +614,8 @@ def write_markdown_report(
         pdr = info.get("pilot_delta_ridge")
         pdr_str = f"{pdr:.4f}" if pdr is not None else "n/a"
         ms = _fmt(info["log2_m_star_mean"], info["log2_m_star_min"], info["log2_m_star_max"])
-        mh5 = _fmt(info["log2_m_half_500k_mean"], info["log2_m_half_500k_min"], info["log2_m_half_500k_max"])
-        mh1 = _fmt(info["log2_m_half_1m_mean"], info["log2_m_half_1m_min"], info["log2_m_half_1m_max"])
+        mh5 = _fmt(info["log2_m_half_low_mean"], info["log2_m_half_low_min"], info["log2_m_half_low_max"])
+        mh1 = _fmt(info["log2_m_half_high_mean"], info["log2_m_half_high_min"], info["log2_m_half_high_max"])
         note = "FLAGGED (pilot $\\Delta_{\\mathrm{ridge}} \\ge 0.03$)" if info.get("threshold_flagged") else "ok"
         lines.append(f"| {OPT_LABELS.get(opt, opt)} | {pdr_str} | {ms} | {mh5} | {mh1} | {note} |")
 
@@ -683,9 +634,9 @@ def write_markdown_report(
         lines.append("")
         lines.append("### Descriptive Seed-Spread Separation Check (Null Hypothesis Criterion)")
         for metric_key, label in [
-            ("log2_m_star", "M* (500K→1M)"),
-            ("log2_m_half_500k", "M_{1/2} (500K)"),
-            ("log2_m_half_1m", "M_{1/2} (1M)"),
+            ("log2_m_star", f"M* ({lo_l}→{hi_l})"),
+            ("log2_m_half_low", f"M_{{1/2}} ({lo_l})"),
+            ("log2_m_half_high", f"M_{{1/2}} ({hi_l})"),
         ]:
             for i in range(len(opt_keys)):
                 for j in range(i + 1, len(opt_keys)):
@@ -752,7 +703,12 @@ def write_markdown_report(
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def generate_all_outputs(exp_dir: Path, off_line_threshold: float = 0.05) -> dict:
+def generate_all_outputs(
+    exp_dir: Path,
+    low_step: int = 250_000,
+    high_step: int = 500_000,
+    off_line_frac: float = 0.5,
+) -> dict:
     """Load experiment outputs, generate all 4 figures, thresholds.json, and report.md."""
     runs_dir = exp_dir / "runs"
     plots_dir = exp_dir / "plots"
@@ -762,7 +718,7 @@ def generate_all_outputs(exp_dir: Path, off_line_threshold: float = 0.05) -> dic
     tuned_path = exp_dir / "tuned_lrs.json"
     tuned = json.loads(tuned_path.read_text(encoding="utf-8")) if tuned_path.exists() else None
     thresholds = compute_thresholds_by_optimizer_and_seed(
-        summaries, tuned=tuned, off_line_threshold=off_line_threshold
+        summaries, tuned=tuned, low_step=low_step, high_step=high_step, off_line_frac=off_line_frac
     )
     with (exp_dir / "thresholds.json").open("w", encoding="utf-8") as f:
         json.dump(thresholds, f, indent=2)
@@ -773,8 +729,8 @@ def generate_all_outputs(exp_dir: Path, off_line_threshold: float = 0.05) -> dic
     diag_path = exp_dir / "diagnostics_results.json"
     diag_records = json.loads(diag_path.read_text(encoding="utf-8")) if diag_path.exists() else []
 
-    plot_q1_thresholds(summaries, thresholds, plots_dir)
-    plot_q1_speed_controls(summaries, plots_dir)
+    plot_q1_thresholds(summaries, thresholds, plots_dir, low_step=low_step, high_step=high_step)
+    plot_q1_speed_controls(summaries, plots_dir, max_step=high_step)
     plot_q2_ood(ood_records, plots_dir)
     plot_mechanistic_diagnostics(diag_records, plots_dir)
     write_markdown_report(thresholds, ood_records, diag_records, exp_dir / "report.md")
@@ -784,9 +740,15 @@ def generate_all_outputs(exp_dir: Path, off_line_threshold: float = 0.05) -> dic
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate all plots and report from an experiment dir.")
     parser.add_argument("--exp-dir", type=str, required=True)
-    parser.add_argument("--off-line-threshold", type=float, default=0.05)
+    parser.add_argument("--mstar-steps", type=int, nargs=2, default=[250_000, 500_000], metavar=("LOW", "HIGH"),
+                        help="Two training budgets compared for M* (and where M_{1/2} is read).")
+    parser.add_argument("--off-line-frac", type=float, default=0.5,
+                        help="Set aside runs whose squared distance from the ridge-dMMSE line exceeds this "
+                        "fraction of the line's squared length.")
     args = parser.parse_args()
-    thresholds = generate_all_outputs(Path(args.exp_dir), off_line_threshold=args.off_line_threshold)
+    thresholds = generate_all_outputs(
+        Path(args.exp_dir), low_step=args.mstar_steps[0], high_step=args.mstar_steps[1], off_line_frac=args.off_line_frac
+    )
     print(json.dumps(thresholds, indent=2))
 
 

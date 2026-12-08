@@ -56,6 +56,42 @@ def is_far_from_both(
     return min(delta_ridge, delta_dmmse) > threshold
 
 
+def off_line_fraction(
+    delta_ridge: float | None,
+    delta_dmmse: float | None,
+    delta_r_d: float | None,
+) -> float | None:
+    """Squared distance from the ridge-dMMSE line, as a fraction of that line's squared length.
+
+    With squared distances Delta_ridge = t^2 D + h^2 and Delta_dMMSE = (1 - t)^2 D + h^2 (D = Delta_r,d,
+    t = unclipped d_rel, h = perpendicular distance), h^2 / D = Delta_ridge / D - t^2. Models on the
+    line (anywhere between ridge and dMMSE) give ~0; a model predicting zero gives several times 1.
+    """
+    vals = (delta_ridge, delta_dmmse, delta_r_d)
+    if any(v is None for v in vals) or not all(math.isfinite(float(v)) for v in vals):  # type: ignore[arg-type]
+        return None
+    dr, dd, drd = float(delta_ridge), float(delta_dmmse), float(delta_r_d)  # type: ignore[arg-type]
+    if drd <= 0.0:
+        return None
+    t = 0.5 * (1.0 + (dr - dd) / drd)
+    return max(0.0, dr / drd - t * t)
+
+
+def is_off_line(
+    delta_ridge: float | None,
+    delta_dmmse: float | None,
+    delta_r_d: float | None,
+    max_frac: float = 0.5,
+) -> bool:
+    """Flag runs far off the ridge-dMMSE line (so d_rel is not fooled by e.g. zero prediction).
+
+    Unlike is_far_from_both, this does not flag models genuinely between ridge and dMMSE, which are
+    the runs that locate M_{1/2}.
+    """
+    frac = off_line_fraction(delta_ridge, delta_dmmse, delta_r_d)
+    return True if frac is None else frac > max_frac
+
+
 def estimate_m_star(
     m_values: Sequence[int],
     delta_ridge_low_budget: Sequence[float],
