@@ -7,8 +7,9 @@ __pycache__/
 dist/
 build/
 
-# Experiment outputs, checkpoints, and local W&B cache
+# Experiment outputs, checkpoints, regenerated figures, and local W&B cache
 experiments/
+figures/
 runs/
 results_*/
 wandb/
@@ -19,3 +20,6 @@ wandb/
 .DS_Store
 .vscode/
 .idea/
+
+.env
+.env.*
