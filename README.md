@@ -32,7 +32,8 @@ This runs completely offline (`WANDB_MODE=disabled`) and writes:
 │   ├── thresholds.json             #   Merged 5-seed M* and M_{1/2} threshold summary
 │   ├── tuned_lrs.json              #   Final settled learning rates per optimizer
 │   ├── stage3_plan.json            #   Focused multi-seed pool-size windows
-│   └── ood_results.json            #   All 5-seed M=inf OOD probe evaluations across 22 checkpoints (Fig 4)
+│   ├── ood_results.json            #   All 5-seed M=inf OOD probe evaluations across 22 checkpoints (Fig 4)
+│   └── ood_sgd_finite_results.json #   5-seed best finite-M SGD (M=4096, 500K & 1M) OOD probe evaluations (Fig 4)
 ├── scripts/
 │   ├── plotting/                   # Self-contained offline plotting scripts (called by reproduce_plots.sh)
 │   │   ├── plot_fig1_sgd_escape.py
