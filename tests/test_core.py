@@ -10,7 +10,6 @@ import torch
 
 from icl_opt.config import ModelConfig, OptimizerConfig, PipelineConfig, TaskConfig, TrainConfig
 from icl_opt.data import generate_task_pool, sample_batch, sample_ood_batch
-from icl_opt.diagnostics import compute_activation_diagnostics, compute_weight_diagnostics
 from icl_opt.estimators import dmmse_predictions, ridge_predictions
 from icl_opt.metrics import compute_d_rel, estimate_m_half, estimate_m_star, is_far_from_both, normalized_mse
 from icl_opt.model import InContextRegressionGPT2
@@ -157,27 +156,8 @@ def test_ood_skewed_covariance_norm_preservation() -> None:
     assert abs(mean_sq_norm - 8.0) < 0.2
 
 
-def test_model_diagnostics_forward_consistency() -> None:
-    torch.manual_seed(42)
-    model = InContextRegressionGPT2(ModelConfig())
-    model.eval()
-    tokens, _, _, _ = sample_batch(16, TaskConfig(), device=torch.device("cpu"))
-    preds_fast = model(tokens)
-    diag = model.forward_with_diagnostics(tokens)
-    assert torch.allclose(preds_fast, diag.preds, atol=1e-5)
-    assert len(diag.layer_hidden_states) == 4
-    assert len(diag.per_head_outputs) == 4
-    assert diag.per_head_outputs[0].shape == (16, 16, 2, 64)
-
-    w_diag = compute_weight_diagnostics(model)
-    a_diag = compute_activation_diagnostics(model, tokens)
-    assert w_diag["mean_spectral_norm"] > 0.0
-    assert w_diag["readout_output_cap"] > 0.0
-    assert 0.5 <= a_diag["mean_head_asymmetry"] <= 1.0
-
-
 def test_end_to_end_mini_pipeline(tmp_path: Path) -> None:
-    """Smoke-test all stages (1..6) matching the revised proposal (EMA, 500K/1M, Muon=Adam aux LR, Raventós check)."""
+    """Smoke-test all stages (1..5) matching the revised proposal (EMA, 500K/1M, Muon=Adam aux LR, Raventós check)."""
     import icl_opt.pipeline as pl
 
     orig_half = pl.default_m_half_only_grid
@@ -196,7 +176,6 @@ def test_end_to_end_mini_pipeline(tmp_path: Path) -> None:
             eval_every=2,
             eval_batches=1,
             ood_n_eval=64,
-            diag_n_eval=64,
             seeds=[0, 1],
             optimizers=["sgd", "adam", "muon"],
             sgd_lr_grid=[1e-2],
@@ -208,7 +187,7 @@ def test_end_to_end_mini_pipeline(tmp_path: Path) -> None:
             use_compile=False,
             wandb_project=None,
         )
-        run_pipeline(pcfg, stages=[1, 2, 3, 4, 5, 6])
+        run_pipeline(pcfg, stages=[1, 2, 3, 4, 5])
     finally:
         pl.default_m_half_only_grid = orig_half
         pl.default_m_star_grid = orig_star
@@ -223,14 +202,12 @@ def test_end_to_end_mini_pipeline(tmp_path: Path) -> None:
     assert "threshold_flagged" in tuned["sgd"]
 
     assert (exp_dir / "ood_results.json").exists()
-    assert (exp_dir / "diagnostics_results.json").exists()
     assert (exp_dir / "thresholds.json").exists()
     assert (exp_dir / "report.md").exists()
     for fig in [
         "fig1_q1_thresholds.png",
         "fig2_q1_speed_controls.png",
         "fig3_q2_ood.png",
-        "fig4_mechanistic.png",
     ]:
         assert (exp_dir / "plots" / fig).exists()
 

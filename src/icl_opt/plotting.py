@@ -1151,76 +1151,9 @@ def plot_q2_ood_vs_id_scales(ood_records: list[dict], out_dir: Path) -> None:
     plt.close(fig)
 
 
-def plot_mechanistic_diagnostics(diag_records: list[dict], out_dir: Path) -> None:
-    """Figure 4: Layer-wise hidden eRank (Ruan [10]), weight stable rank (Liu [9]), head asymmetry (Dragutinović [8])."""
-    if not diag_records:
-        return
-    _setup_style()
-
-    final_by_os: dict[tuple[str, int], dict] = {}
-    for r in diag_records:
-        key = (r["optimizer"], int(r["seed"]))
-        if key not in final_by_os or r["step"] > final_by_os[key]["step"]:
-            final_by_os[key] = r
-
-    optimizers = [o for o in ["sgd", "adam", "muon"] if any(k[0] == o for k in final_by_os)]
-    fig, axes = plt.subplots(1, 3, figsize=(14.5, 4.0))
-
-    ax = axes[0]
-    for opt in optimizers:
-        arrs = [rec["activations"]["layer_hidden_erank"] for (o, _), rec in final_by_os.items() if o == opt]
-        if not arrs:
-            continue
-        mat = np.asarray(arrs)
-        layers = np.arange(1, mat.shape[1] + 1)
-        ax.plot(layers, mat.mean(axis=0), color=OPT_COLORS[opt], marker=OPT_MARKERS[opt], label=OPT_LABELS[opt])
-        if mat.shape[0] > 1:
-            ax.fill_between(layers, mat.min(axis=0), mat.max(axis=0), color=OPT_COLORS[opt], alpha=0.16)
-    ax.set_xlabel("Transformer layer")
-    ax.set_ylabel("Hidden-state effective rank (eRank)")
-    ax.set_title("(A) Hidden-state eRank (Ruan [10])")
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend(frameon=False)
-
-    ax = axes[1]
-    xs = np.arange(len(optimizers))
-    for i, opt in enumerate(optimizers):
-        sr = [rec["weights"]["mean_stable_rank"] for (o, _), rec in final_by_os.items() if o == opt]
-        if sr:
-            ax.bar(i, float(np.mean(sr)), width=0.55, color=OPT_COLORS[opt], alpha=0.75)
-            ax.scatter([i] * len(sr), sr, color="black", s=25, zorder=5)
-    ax.set_xticks(xs, [OPT_LABELS[o] for o in optimizers])
-    ax.set_ylabel("Mean hidden-weight stable rank")
-    ax.set_title("(B) Weight stable rank (Liu [9])")
-
-    ax = axes[2]
-    for opt in optimizers:
-        arrs = [rec["activations"]["layer_head_asymmetry"] for (o, _), rec in final_by_os.items() if o == opt]
-        if not arrs:
-            continue
-        mat = np.asarray(arrs)
-        layers = np.arange(1, mat.shape[1] + 1)
-        ax.plot(layers, mat.mean(axis=0), color=OPT_COLORS[opt], marker=OPT_MARKERS[opt], label=OPT_LABELS[opt])
-        if mat.shape[0] > 1:
-            ax.fill_between(layers, mat.min(axis=0), mat.max(axis=0), color=OPT_COLORS[opt], alpha=0.16)
-    ax.axhline(0.5, color="black", linestyle=":", linewidth=1.0, label="Symmetric (0.5)")
-    ax.set_ylim(0.45, 1.02)
-    ax.set_xlabel("Transformer layer")
-    ax.set_ylabel("Dominant-head share max(h0, h1)/(h0+h1)")
-    ax.set_title("(C) Head asymmetry (Dragutinović [8])")
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend(frameon=False)
-
-    fig.tight_layout()
-    for ext in ("png", "pdf"):
-        fig.savefig(out_dir / f"fig4_mechanistic.{ext}", bbox_inches="tight")
-    plt.close(fig)
-
-
 def write_markdown_report(
     thresholds: dict[str, dict],
     ood_records: list[dict],
-    diag_records: list[dict],
     out_path: Path,
 ) -> None:
     """Write a concise results report matching the revised proposal's criteria."""
@@ -1309,26 +1242,6 @@ def write_markdown_report(
             qs_v = np.mean([r["probes"]["query_scale_16_nv0.25"]["rel_ridge_err_last"] for r in recs])
             is_v = np.mean([r["probes"]["input_scale_3_nv0.25"]["rel_ridge_err_all"] for r in recs])
             lines.append(f"| {OPT_LABELS.get(opt, opt)} | {id_v:.4e} | {sk_v:.4e} | {qs_v:.4e} | {is_v:.4e} |")
-
-    if diag_records:
-        lines.extend(["", "## Bonus Mechanistic Probes ($M=\\infty$, Final EMA Checkpoints)", ""])
-        final_by_os = {}
-        for r in diag_records:
-            k = (r["optimizer"], int(r["seed"]))
-            if k not in final_by_os or r["step"] > final_by_os[k]["step"]:
-                final_by_os[k] = r
-        lines.append(
-            "| Optimizer | Mean Hidden eRank | Mean Weight Stable Rank | Mean Spec Norm | Readout Cap | Mean Head Asymmetry |"
-        )
-        lines.append("|---|---:|---:|---:|---:|---:|")
-        for opt in sorted({k[0] for k in final_by_os}):
-            recs = [v for (o, _), v in final_by_os.items() if o == opt]
-            er = np.mean([r["activations"]["mean_hidden_erank"] for r in recs])
-            sr = np.mean([r["weights"]["mean_stable_rank"] for r in recs])
-            sn = np.mean([r["weights"]["mean_spectral_norm"] for r in recs])
-            rc = np.mean([r["weights"]["readout_output_cap"] for r in recs])
-            ha = np.mean([r["activations"]["mean_head_asymmetry"] for r in recs])
-            lines.append(f"| {OPT_LABELS.get(opt, opt)} | {er:.2f} | {sr:.2f} | {sn:.2f} | {rc:.2f} | {ha:.3f} |")
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1450,7 +1363,7 @@ def plot_saddle_escape_scaling(summaries: list[dict], out_dir: Path, escape_thre
 
 
 def generate_all_outputs(exp_dir: Path, off_line_threshold: float = 0.05) -> dict:
-    """Load experiment outputs, generate all 4 figures, thresholds.json, and report.md."""
+    """Load experiment outputs, generate figures, thresholds.json, and report.md."""
     runs_dir = exp_dir / "runs"
     plots_dir = exp_dir / "plots"
     plots_dir.mkdir(parents=True, exist_ok=True)
@@ -1467,9 +1380,6 @@ def generate_all_outputs(exp_dir: Path, off_line_threshold: float = 0.05) -> dic
     ood_path = exp_dir / "ood_results.json"
     ood_records = json.loads(ood_path.read_text(encoding="utf-8")) if ood_path.exists() else []
 
-    diag_path = exp_dir / "diagnostics_results.json"
-    diag_records = json.loads(diag_path.read_text(encoding="utf-8")) if diag_path.exists() else []
-
     stage3_plan_path = exp_dir / "stage3_plan.json"
     stage3_plan = json.loads(stage3_plan_path.read_text(encoding="utf-8")) if stage3_plan_path.exists() else None
 
@@ -1477,13 +1387,12 @@ def generate_all_outputs(exp_dir: Path, off_line_threshold: float = 0.05) -> dic
     plot_q1_threshold_summary(thresholds, plots_dir, stage3_plan=stage3_plan)
     plot_q1_speed_controls(summaries, plots_dir)
     plot_q2_ood(ood_records, plots_dir)
-    plot_mechanistic_diagnostics(diag_records, plots_dir)
     saddle_fits = plot_saddle_escape_scaling(summaries, plots_dir)
     if saddle_fits:
         thresholds["_saddle_escape_scaling"] = saddle_fits
         with (exp_dir / "thresholds.json").open("w", encoding="utf-8") as f:
             json.dump(thresholds, f, indent=2)
-    write_markdown_report(thresholds, ood_records, diag_records, exp_dir / "report.md")
+    write_markdown_report(thresholds, ood_records, exp_dir / "report.md")
     return thresholds
 
 

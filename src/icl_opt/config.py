@@ -139,7 +139,6 @@ class PipelineConfig:
     eval_every: int = 10_000
     eval_batches: int = 8
     ood_n_eval: int = 2048
-    diag_n_eval: int = 1024
     # 5 seeds per revised proposal: seed 0 runs the full grid; seeds 1..4 run at M=inf + threshold windows
     seeds: list[int] = field(default_factory=lambda: [0, 1, 2, 3, 4])
     optimizers: list[OptimizerName] = field(default_factory=lambda: ["sgd", "adam", "muon"])

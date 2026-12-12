@@ -26,7 +26,6 @@ dev = [
 icl-train = "icl_opt.train:main"
 icl-pipeline = "icl_opt.pipeline:main"
 icl-eval-ood = "icl_opt.eval_ood:main"
-icl-diagnostics = "icl_opt.diagnostics:main"
 icl-plot = "icl_opt.plotting:main"
 
 [tool.hatch.build.targets.wheel]

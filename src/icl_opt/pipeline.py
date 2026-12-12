@@ -9,8 +9,7 @@ Stages:
   3 (grid_multiseed): Seeds 2..5 (0-indexed 1..4) at M=inf and around each optimizer's M* and M_{1/2} windows,
                       plus optional 10-run Raventós et al. [2] replication check (Adam, triangle LR, BS 256/512).
   4 (eval_ood):       E2 OOD probes (squared gap to ridge / ridge mean squared prediction) on M=inf checkpoints.
-  5 (diagnostics):    Mechanistic probes (weight spectra, readout cap, hidden eRank, head asymmetry).
-  6 (plot):           Generate NeurIPS-style figures, thresholds.json, report.md, and W&B Results Artifact.
+  5 (plot):           Generate NeurIPS-style figures, thresholds.json, report.md, and W&B Results Artifact.
 """
 
 from __future__ import annotations
@@ -42,7 +41,6 @@ from icl_opt.config import (
     default_m_star_grid,
     default_raventos_check_grid,
 )
-from icl_opt.diagnostics import evaluate_checkpoints_diagnostics
 from icl_opt.eval_ood import evaluate_runs_ood
 from icl_opt.metrics import estimate_m_half, estimate_m_star, is_far_from_both
 from icl_opt.plotting import generate_all_outputs, load_all_summaries
@@ -695,22 +693,9 @@ def stage4_eval_ood(pcfg: PipelineConfig, exp_dir: Path) -> list[dict]:
     return evaluate_runs_ood(run_dirs, out_path, n_eval=pcfg.ood_n_eval)
 
 
-def stage5_diagnostics(pcfg: PipelineConfig, exp_dir: Path) -> list[dict]:
-    """Run mechanistic diagnostics on final M=inf checkpoints."""
-    runs_dir = exp_dir / "runs"
-    ckpts: list[Path] = []
-    for run_dir in sorted(runs_dir.glob("e1_*_M_inf_*")):
-        found = sorted((run_dir / "checkpoints").glob("step_*.pt"))
-        if found:
-            ckpts.append(found[-1])
-    out_path = exp_dir / "diagnostics_results.json"
-    print(f"\n=== [stage5_diagnostics] Analyzing {len(ckpts)} final M=inf checkpoint(s) ===", flush=True)
-    return evaluate_checkpoints_diagnostics(ckpts, out_path, n_eval=pcfg.diag_n_eval)
-
-
-def stage6_plot_and_sync(pcfg: PipelineConfig, exp_dir: Path) -> dict:
+def stage5_plot_and_sync(pcfg: PipelineConfig, exp_dir: Path) -> dict:
     """Generate plots + report.md, upload plots & results artifact to W&B, optionally sync to S3."""
-    print(f"\n=== [stage6_plot] Generating figures and report in {exp_dir} ===", flush=True)
+    print(f"\n=== [stage5_plot] Generating figures and report in {exp_dir} ===", flush=True)
     thresholds = generate_all_outputs(exp_dir, off_line_threshold=pcfg.off_line_threshold)
 
     if pcfg.wandb_project and os.environ.get("WANDB_MODE", "") != "disabled":
@@ -737,7 +722,6 @@ def stage6_plot_and_sync(pcfg: PipelineConfig, exp_dir: Path) -> dict:
                     "thresholds.json",
                     "tuned_lrs.json",
                     "ood_results.json",
-                    "diagnostics_results.json",
                     "benchmark_summary.json",
                     "stage3_plan.json",
                 ]:
@@ -749,10 +733,10 @@ def stage6_plot_and_sync(pcfg: PipelineConfig, exp_dir: Path) -> dict:
                 wb.log_artifact(res_art, aliases=["latest"])
             wb.finish()
         except Exception as exc:
-            print(f"[stage6] W&B summary upload skipped ({exc}).", flush=True)
+            print(f"[stage5] W&B summary upload skipped ({exc}).", flush=True)
 
     if pcfg.s3_uri:
-        print(f"[stage6] Syncing {exp_dir} -> {pcfg.s3_uri}", flush=True)
+        print(f"[stage5] Syncing {exp_dir} -> {pcfg.s3_uri}", flush=True)
         subprocess.run(["aws", "s3", "sync", str(exp_dir), pcfg.s3_uri], check=False)
 
     return thresholds
@@ -790,9 +774,7 @@ def run_pipeline(pcfg: PipelineConfig, stages: list[int]) -> None:
     if 4 in stages:
         stage4_eval_ood(pcfg, exp_dir)
     if 5 in stages:
-        stage5_diagnostics(pcfg, exp_dir)
-    if 6 in stages:
-        stage6_plot_and_sync(pcfg, exp_dir)
+        stage5_plot_and_sync(pcfg, exp_dir)
 
 
 def main() -> None:
@@ -852,8 +834,8 @@ def main() -> None:
         "--stages",
         type=int,
         nargs="+",
-        default=[0, 1, 2, 3, 4, 5, 6],
-        help="Subset of stages 0..6 to execute.",
+        default=[0, 1, 2, 3, 4, 5],
+        help="Subset of stages 0..5 to execute.",
     )
     args = parser.parse_args()
 

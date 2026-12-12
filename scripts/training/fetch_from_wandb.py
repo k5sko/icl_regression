@@ -33,11 +33,11 @@ def load_dotenv(path: Path = Path(".env")) -> None:
 
 
 def fetch_clean_e1_runs(out_path: Path) -> list[dict]:
-    """Fetch 250K, 500K, and 1M eval snapshots for every clean E1 finite-M run."""
+    """Fetch 500K and 1M eval snapshots for every clean E1 finite-M run."""
     load_dotenv()
     api = wandb.Api(timeout=60)
 
-    dedup: dict[tuple[str, int, int, int], tuple[str, dict, object]] = {}
+    dedup: dict[tuple[str, int, int, int], tuple[str, dict]] = {}
     for opt, (target_lr, target_aux) in TARGET_SPECS.items():
         flt: dict = {"group": f"e1_{opt}", "state": "finished", "config.optim.lr": target_lr}
         if target_aux is not None:
@@ -80,7 +80,7 @@ def fetch_clean_e1_runs(out_path: Path) -> list[dict]:
                 "total_steps": total_steps,
                 "min_new_delta_ridge": summ.get("min_new_delta_ridge"),
             }
-            # Populate known snapshots directly from summary (no extra API call for 500K runs)
+            # Populate 500K and 1M snapshots directly from W&B run summaries
             if total_steps >= 900_000:
                 rec["new_delta_ridge_500k"] = summ.get("mid_new_delta_ridge")
                 rec["new_delta_ridge_1m"] = summ.get("final_new_delta_ridge")
@@ -89,9 +89,7 @@ def fetch_clean_e1_runs(out_path: Path) -> list[dict]:
                 rec["seen_delta_ridge_500k"] = summ.get("mid_seen_delta_ridge")
                 rec["seen_delta_dmmse_500k"] = summ.get("mid_seen_delta_dmmse")
             else:
-                rec["new_delta_ridge_250k"] = summ.get("mid_new_delta_ridge")
                 rec["new_delta_ridge_500k"] = summ.get("final_new_delta_ridge")
-                rec["seen_d_rel_250k"] = summ.get("mid_seen_d_rel")
                 rec["seen_d_rel_500k"] = summ.get("final_seen_d_rel")
                 rec["seen_delta_ridge_500k"] = summ.get("final_seen_delta_ridge")
                 rec["seen_delta_dmmse_500k"] = summ.get("final_seen_delta_dmmse")
@@ -99,27 +97,7 @@ def fetch_clean_e1_runs(out_path: Path) -> list[dict]:
             key = (opt, seed, int(num_tasks), total_steps)
             created = str(getattr(run, "created_at", ""))
             if key not in dedup or created > dedup[key][0]:
-                dedup[key] = (created, rec, run)
-
-    # For 1M runs, fetch the single 250K eval row from history so 250K-vs-500K plots work offline too
-    long_items = [(rec, run) for _, rec, run in dedup.values() if rec["total_steps"] >= 900_000]
-    print(f"[fetch] Pulling 250K snapshot for {len(long_items)} 1M-step runs ...", flush=True)
-    for i, (rec, run) in enumerate(long_items, 1):
-        best_row = None
-        best_dist = 10**9
-        for row in run.scan_history(keys=["step", "new_delta_ridge", "seen_d_rel"], page_size=500):
-            st = row.get("step")
-            if st is None:
-                continue
-            d = abs(int(st) - 250_000)
-            if d < best_dist:
-                best_dist = d
-                best_row = row
-        if best_row is not None and best_dist <= 10_000:
-            rec["new_delta_ridge_250k"] = best_row.get("new_delta_ridge")
-            rec["seen_d_rel_250k"] = best_row.get("seen_d_rel")
-        if i % 20 == 0 or i == len(long_items):
-            print(f"  [{i}/{len(long_items)}] fetched 250K snapshots", flush=True)
+                dedup[key] = (created, rec)
 
     records = [v[1] for v in dedup.values()]
     records.sort(key=lambda r: (r["optimizer"], r["seed"], r["num_tasks"], r["total_steps"]))

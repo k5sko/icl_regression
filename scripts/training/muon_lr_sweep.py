@@ -9,7 +9,7 @@ Why this exists:
 
 This sweep tests lower (muon_lr, aux_lr) pairs over full 1M steps on M=inf and M=8192
 (canary finite-M where old Muon degraded 4.7x), prints a 1M-stability table, writes
-tuned_lrs.json for the best 1M-stable config, and can optionally launch Stages 2..6
+tuned_lrs.json for the best 1M-stable config, and can optionally launch Stages 2..5
 automatically (--then-run-full).
 """
 
@@ -78,7 +78,7 @@ def main() -> None:
     parser.add_argument(
         "--then-run-full",
         action="store_true",
-        help="After picking the best 1M-stable (lr, aux_lr), immediately run Stages 2..6 for Muon.",
+        help="After picking the best 1M-stable (lr, aux_lr), immediately run Stages 2..5 for Muon.",
     )
     args = parser.parse_args()
 
@@ -237,8 +237,8 @@ def main() -> None:
     print(json.dumps(tuned, indent=2), flush=True)
 
     if args.then_run_full:
-        print("\n--then-run-full set: launching Stages 2, 3, 4, 5, 6 for clean Muon ...", flush=True)
-        run_pipeline(pcfg, stages=[2, 3, 4, 5, 6])
+        print("\n--then-run-full set: launching Stages 2, 3, 4, 5 for clean Muon ...", flush=True)
+        run_pipeline(pcfg, stages=[2, 3, 4, 5])
 
 
 if __name__ == "__main__":
