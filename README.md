@@ -17,7 +17,8 @@ This runs completely offline (`WANDB_MODE=disabled`) and writes:
 - `figures/fig1_sgd_escape.{png,pdf}` + `escape_steps.csv` — **Figure 1:** SGD seen-task loss plateaus & $t_{\text{escape}} \propto M^{0.45}$ scaling.
 - `figures/fig2_q1_transitions.{png,pdf}` — **Figure 2:** 5-seed $d_{\mathrm{rel}}$ at 500K ($M_{1/2}$) and $\Delta_{\mathrm{ridge}}^{\text{new}}$ (`1M − 500K`, $M^*$).
 - `figures/fig3_q1_thresholds_summary.{png,pdf}` + `table2_thresholds.md` — **Figure 3 & Table 2:** 5-seed $M_{1/2}$ (500K) and $M^*$ (`500K vs 1M`) medians and min–max ranges.
-- `figures/fig4_q2_ood.{png,pdf}`, `fig4b_q2_ood_all_scales.{png,pdf}`, + `summary_report.md` — **Figure 4 & summary report:** Q2 distribution-shift probes (final 500K sweeps & OOD error vs. in-distribution $\Delta_{\mathrm{ridge}}$) and consolidated Q1+Q2 Markdown summary.
+- `figures/fig4_q2_ood.{png,pdf}`, `fig4b_q2_ood_all_scales.{png,pdf}`, + `summary_report.md` — **Figure 4 & summary report:** Q2 distribution-shift probes (final sweeps & OOD error vs. in-distribution $\Delta_{\mathrm{ridge}}$) and consolidated Q1+Q2 Markdown summary.
+- `figures/fig_train_loss.{png,pdf}`, `fig_seen_loss.{png,pdf}`, `fig_new_loss.{png,pdf}` — **Loss curves (5 seeds × 3 optimizers):** full training, seen-task, and new-task loss trajectories across all $M$ + $M=\infty$, with Ridge and color-matched dMMSE($M$) baselines.
 
 ---
 
@@ -29,6 +30,8 @@ This runs completely offline (`WANDB_MODE=disabled`) and writes:
 ├── data/                           # Compact final-LR evaluation outputs (SGD 1e-2, Adam 1e-3, Muon 1e-4/3e-4)
 │   ├── sgd_histories_seed0.csv     #   Seed-0 SGD seen-task loss trajectories (Fig 1)
 │   ├── e1_runs.json                #   All 5-seed E1 metrics at 500K and 1M steps (Figs 2 & 3, Table 2)
+│   ├── e1_loss_histories.csv.gz    #   All 5-seed step-wise train/seen/new loss trajectories (all M & M=inf)
+│   ├── e1_baselines.json           #   Exact per-(seed, M) Ridge & dMMSE baseline losses
 │   ├── thresholds.json             #   Merged 5-seed M* and M_{1/2} threshold summary
 │   ├── tuned_lrs.json              #   Final settled learning rates per optimizer
 │   ├── stage3_plan.json            #   Focused multi-seed pool-size windows
@@ -38,7 +41,8 @@ This runs completely offline (`WANDB_MODE=disabled`) and writes:
 │   ├── plotting/                   # Self-contained offline plotting scripts (called by reproduce_plots.sh)
 │   │   ├── plot_fig1_sgd_escape.py
 │   │   ├── plot_fig2_3_thresholds.py
-│   │   └── plot_fig4_ood.py
+│   │   ├── plot_fig4_ood.py
+│   │   └── plot_loss_curves.py
 │   └── training/                   # Multi-GPU cloud launchers, Muon stability sweep, optional W&B fetcher
 │       ├── lambda_setup.sh
 │       ├── run_lambda.sh

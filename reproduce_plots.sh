@@ -12,6 +12,7 @@ mkdir -p "${OUT_DIR}"
 uv run python scripts/plotting/plot_fig1_sgd_escape.py     --data-dir data --out-dir "${OUT_DIR}"
 uv run python scripts/plotting/plot_fig2_3_thresholds.py   --data-dir data --out-dir "${OUT_DIR}"
 uv run python scripts/plotting/plot_fig4_ood.py            --data-dir data --out-dir "${OUT_DIR}"
+uv run python scripts/plotting/plot_loss_curves.py         --data-dir data --out-dir "${OUT_DIR}"
 
 echo ""
 echo "=== Done! Generated files in ${OUT_DIR}/ ==="
