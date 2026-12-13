@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Figure 1: SGD saddle-point plateau and escape-time scaling t_escape ~ M^alpha (seed 0).
 
+Matches Figure 1 of the paper.
+
 Reads:  data/sgd_histories_seed0.csv  (no W&B API key required)
 Writes: figures/fig1_sgd_escape.{png,pdf}
         figures/escape_steps.csv
@@ -20,12 +22,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from icl_opt.plotting import _setup_style
-
 FRACS = [
-    (0.10, "o", "#1b9e77", "10% of the way down"),
-    (0.25, "s", "#d95f02", "25% of the way down"),
-    (0.50, "^", "#7570b3", "50% of the way down"),
+    (0.10, "o", "#1f77b4", "10% of the way down"),
+    (0.25, "s", "#ff7f0e", "25% of the way down"),
+    (0.50, "^", "#2ca02c", "50% of the way down"),
 ]
 
 
@@ -47,7 +47,20 @@ def main() -> None:
     parser.add_argument("--out-dir", type=str, default="figures")
     args = parser.parse_args()
 
-    _setup_style()
+    plt.rcParams.update(
+        {
+            "font.size": 9.5,
+            "axes.titlesize": 10.5,
+            "axes.labelsize": 9.5,
+            "legend.fontsize": 7.4,
+            "xtick.labelsize": 8.8,
+            "ytick.labelsize": 8.8,
+            "axes.grid": True,
+            "grid.alpha": 0.25,
+            "figure.dpi": 220,
+        }
+    )
+
     in_csv = Path(args.data_dir) / "sgd_histories_seed0.csv"
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -74,24 +87,38 @@ def main() -> None:
         w.writeheader()
         w.writerows(escape_rows)
 
-    fig, axes = plt.subplots(1, 2, figsize=(13.2, 4.8))
+    fig, axes = plt.subplots(1, 2, figsize=(13.0, 4.9))
 
-    # Panel A: SGD seen-task loss trajectories across pool sizes
+    # --- Panel (A): SGD seen-task loss trajectories across pool sizes ---
     ax = axes[0]
     cmap = plt.get_cmap("viridis")
     for idx, m in enumerate(ms):
         pts = [(s / 1000.0, l) for s, l in sorted(by_m[m]) if s <= 300_000]
         xs, ys = zip(*pts)
-        ax.plot(xs, ys, color=cmap(idx / max(len(ms) - 1, 1)), linewidth=1.6, label=f"$M={m}$")
-    ax.axhline(1.03125, color="black", linestyle=":", linewidth=1.1)
-    ax.text(296, 1.045, "predict-0 level (1.031)", ha="right", va="bottom", fontsize=8.5)
+        ax.plot(xs, ys, color=cmap(idx / max(len(ms) - 1, 1)), linewidth=1.4, label=f"M={m}")
+    ax.axhline(1.03125, color="black", linestyle=":", linewidth=1.0)
+    ax.text(297, 1.055, "predict-0 level", ha="right", va="bottom", fontsize=8.0, color="#222222")
     ax.set_xlim(0, 300)
-    ax.set_xlabel("Training step (K)")
-    ax.set_ylabel("Seen-task loss")
-    ax.set_title("(A) SGD+Mom: seen-task loss by pool size (seed 0)")
-    ax.legend(ncol=2, fontsize=7.6, frameon=False, loc="center right", bbox_to_anchor=(1.0, 0.62))
+    ax.set_xticks([0, 50, 100, 150, 200, 250, 300])
+    ax.set_ylim(0.05, 1.18)
+    ax.set_yticks([0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.set_xlabel("training step (K)")
+    ax.set_ylabel("seen-task loss")
+    ax.set_title("(A) SGD: loss on training tasks, seed 0")
+    ax.legend(
+        ncol=2,
+        fontsize=7.2,
+        frameon=True,
+        facecolor="white",
+        edgecolor="#cccccc",
+        framealpha=0.92,
+        loc="center right",
+        bbox_to_anchor=(0.985, 0.56),
+        handlelength=1.4,
+        columnspacing=0.9,
+    )
 
-    # Panel B: Escape step vs pool size M (log-log)
+    # --- Panel (B): Escape step vs pool size M (log-log) ---
     ax = axes[1]
     for frac, mk, col, lab in FRACS:
         sub = [r for r in escape_rows if r["frac"] == frac and math.isfinite(r["escape_step"])]
@@ -103,8 +130,8 @@ def main() -> None:
                 [r["escape_step"] / 1000.0 for r in good],
                 marker=mk,
                 color=col,
-                linewidth=1.9,
-                markersize=5.5,
+                linewidth=1.6,
+                markersize=4.5,
                 label=f"SGD, {lab}",
             )
         if bnd:
@@ -112,10 +139,11 @@ def main() -> None:
                 [r["M"] for r in bnd],
                 [10.0] * len(bnd),
                 marker=mk,
-                facecolors="none",
+                facecolors="white",
                 edgecolors=col,
-                s=44,
-                linewidths=1.4,
+                s=28,
+                linewidths=1.2,
+                zorder=5,
             )
 
     fit_pts = [
@@ -126,37 +154,64 @@ def main() -> None:
         ly = np.log(np.asarray([r["escape_step"] for r in fit_pts], dtype=float))
         slope, intercept = np.polyfit(lx, ly, 1)
         xx = np.geomspace(min(r["M"] for r in fit_pts), max(r["M"] for r in fit_pts), 60)
-        ax.plot(xx, np.exp(intercept) * (xx**slope) / 1000.0, "k--", lw=1.3, label=rf"fit (10%): $t \propto M^{{{slope:.2f}}}$")
+        ax.plot(
+            xx,
+            np.exp(intercept) * (xx**slope) / 1000.0,
+            "k--",
+            lw=1.2,
+            label=rf"fit (10%): $t \propto M^{{{slope:.2f}}}$",
+        )
         m0 = float(min(r["M"] for r in fit_pts))
         ax.plot(
             xx,
             np.exp(intercept) * (m0**slope) * ((xx / m0) ** 0.5) / 1000.0,
-            color="gray",
+            color="#666666",
             linestyle=":",
-            lw=1.3,
+            lw=1.2,
             label=r"$\sqrt{M}$ reference",
         )
 
-    ax.axhspan(0, 10, color="#bbbbbb", alpha=0.22)
-    ax.text(4.5, 6.0, "Adam & Muon: every $M$ escapes\nbefore the first eval (10K)", fontsize=8.5, color="#555555")
+    ax.axhspan(0, 10, color="#cccccc", alpha=0.35, zorder=0)
     ax.text(
-        0.97,
-        0.96,
+        2**2.1,
+        5.8,
+        "Adam & Muon: every M escapes\nbefore the first eval (10K)",
+        fontsize=7.6,
+        color="#444444",
+        va="center",
+    )
+    ax.text(
+        0.975,
+        0.965,
         r"SGD, $M = \infty$: no escape by 500K" + "\n(off the chart)",
         transform=ax.transAxes,
         ha="right",
         va="top",
-        fontsize=8.5,
+        fontsize=7.6,
+        color="#222222",
     )
     ax.set_xscale("log", base=2)
     ax.set_yscale("log")
-    ax.set_ylim(3, 700)
-    ax.set_xlabel(r"Number of training tasks $M$")
-    ax.set_ylabel("Escape step (K)")
+    ax.set_xlim(2**1.4, 2**15.8)
+    ax.set_xticks([2**2, 2**4, 2**6, 2**8, 2**10, 2**12, 2**14])
+    ax.set_ylim(4.0, 480.0)
+    ax.set_xlabel("number of training tasks M")
+    ax.set_ylabel("escape step (K)")
     ax.set_title("(B) Steps to leave the predict-0 plateau")
-    ax.legend(fontsize=8.0, frameon=False, loc="upper left")
+    ax.legend(fontsize=7.3, frameon=False, loc="upper left")
 
-    fig.tight_layout()
+    fig.text(
+        0.5,
+        -0.015,
+        "Escape = first step where seen-task loss has fallen the given fraction of the way from its step-0 (predict-0) "
+        "value to its best value; linear interpolation between evals every 10K steps. Open markers: escaped within the "
+        "first 10K, so step is only bounded.",
+        ha="center",
+        fontsize=7.3,
+        color="#333333",
+    )
+
+    fig.tight_layout(rect=(0.0, 0.02, 1.0, 1.0))
     for ext in ("png", "pdf"):
         fig.savefig(out_dir / f"fig1_sgd_escape.{ext}", dpi=220, bbox_inches="tight")
     plt.close(fig)

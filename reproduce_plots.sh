@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerate every figure and summary table in the paper from committed data/ files.
-# Runs completely offline in ~15 seconds — NO Weights & Biases API key required!
+# Runs completely offline in ~1 minute — NO Weights & Biases API key required!
 set -euo pipefail
 
 OUT_DIR="${1:-figures}"

@@ -4,8 +4,8 @@
 #
 # Usage:
 #   ./reproduce_from_checkpoints.sh                 # Full 577-ckpt Q1 + Q2 eval (~1-2 min GPU / ~75 min CPU)
-#   ./reproduce_from_checkpoints.sh --quick-cpu     # Fast CPU preset (~1.5 min): seed 0 full M-grid (75 Q1) + 4 final Q2 @ n_eval=512
-#   ./reproduce_from_checkpoints.sh --q2-final-only # All 5 seeds Q1 (247 ckpts) + 20 final Q2 ckpts (~12 min CPU)
+#   ./reproduce_from_checkpoints.sh --quick-cpu     # Fast CPU preset (~2.5 min): seed 0 full M-grid + 11-step Q2 trajectories @ n_eval=512
+#   ./reproduce_from_checkpoints.sh --q2-final-only # All 5 seeds Q1 (247 ckpts) + 15 final Q2 ckpts (omits Row 2 trajectories)
 #   ./reproduce_from_checkpoints.sh --q1-only       # All 5 seeds Q1 thresholds only (247 ckpts, ~8 min CPU)
 #
 # Environment overrides:

@@ -111,8 +111,8 @@ def fetch_clean_e1_runs(out_path: Path) -> list[dict]:
     return records
 
 
-def fetch_clean_e1_histories(out_csv_gz: Path, out_baselines: Path) -> None:
-    """Fetch full step-wise train/seen/new loss histories and exact Ridge/dMMSE baselines."""
+def fetch_clean_e1_histories(out_csv_gz: Path) -> None:
+    """Fetch full step-wise train/seen/new loss histories across all clean E1 runs."""
     load_dotenv()
     api = wandb.Api(timeout=60)
 
@@ -157,27 +157,13 @@ def fetch_clean_e1_histories(out_csv_gz: Path, out_baselines: Path) -> None:
     items = list(dedup.values())
     print(f"[histories] Pulling step histories for {len(items)} deduplicated runs ...", flush=True)
 
-    hist_keys = [
-        "step",
-        "train_loss",
-        "seen_loss",
-        "new_loss",
-        "seen_ridge_loss",
-        "seen_dmmse_loss",
-        "new_ridge_loss",
-        "new_dmmse_loss",
-    ]
+    hist_keys = ["step", "train_loss", "seen_loss", "new_loss"]
 
-    def _pull_one(item: tuple[int, str, dict, object]) -> tuple[list[dict], tuple[int, str], dict]:
+    def _pull_one(item: tuple[int, str, dict, object]) -> list[dict]:
         _, _, meta, run = item
-        # W&B scan_history filters out rows missing any requested key; M=inf has no seen_* or new_dmmse_* keys
-        req_keys = (
-            ["step", "train_loss", "new_loss", "new_ridge_loss"]
-            if meta["num_tasks"] == "inf"
-            else hist_keys
-        )
+        # W&B scan_history filters out rows missing any requested key; M=inf has no seen_loss
+        req_keys = ["step", "train_loss", "new_loss"] if meta["num_tasks"] == "inf" else hist_keys
         rows_out: list[dict] = []
-        base: dict[str, float] = {}
         for row in run.scan_history(keys=req_keys, page_size=500):
             st = row.get("step")
             if st is None:
@@ -194,23 +180,15 @@ def fetch_clean_e1_histories(out_csv_gz: Path, out_baselines: Path) -> None:
                     "new_loss": "" if row.get("new_loss") is None else f"{float(row['new_loss']):.6g}",
                 }
             )
-            if not base:
-                for bk in ("seen_ridge_loss", "seen_dmmse_loss", "new_ridge_loss", "new_dmmse_loss"):
-                    if row.get(bk) is not None:
-                        base[bk] = float(row[bk])
         rows_out.sort(key=lambda r: r["step"])
-        return rows_out, (meta["seed"], meta["num_tasks"]), base
+        return rows_out
 
     all_rows: list[dict] = []
-    baselines: dict[str, dict[str, dict[str, float]]] = {}
     done = 0
     with ThreadPoolExecutor(max_workers=8) as ex:
         futs = [ex.submit(_pull_one, it) for it in items]
         for fut in as_completed(futs):
-            rows_out, (seed, m_label), base = fut.result()
-            all_rows.extend(rows_out)
-            if base:
-                baselines.setdefault(str(seed), {}).setdefault(m_label, {}).update(base)
+            all_rows.extend(fut.result())
             done += 1
             if done % 30 == 0 or done == len(items):
                 print(f"  [{done}/{len(items)}] pulled histories ({len(all_rows)} rows)", flush=True)
@@ -248,15 +226,8 @@ def fetch_clean_e1_histories(out_csv_gz: Path, out_baselines: Path) -> None:
         w.writeheader()
         w.writerows(all_rows)
 
-    # Sort baseline JSON keys cleanly
-    sorted_base = {
-        s: {m: baselines[s][m] for m in sorted(baselines[s], key=_m_sort)}
-        for s in sorted(baselines, key=int)
-    }
-    out_baselines.write_text(json.dumps(sorted_base, indent=2) + "\n", encoding="utf-8")
     print(
-        f"[histories] Saved {len(all_rows)} rows ({out_csv_gz.stat().st_size / 1024:.1f} KB) -> {out_csv_gz}\n"
-        f"[histories] Saved baselines -> {out_baselines}",
+        f"[histories] Saved {len(all_rows)} rows ({out_csv_gz.stat().st_size / 1024:.1f} KB) -> {out_csv_gz}",
         flush=True,
     )
 
@@ -264,9 +235,9 @@ def fetch_clean_e1_histories(out_csv_gz: Path, out_baselines: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fetch clean E1 metrics & loss histories from W&B into data/.")
     parser.add_argument("--runs-only", action="store_true", help="Only refresh data/e1_runs.json.")
-    parser.add_argument("--histories-only", action="store_true", help="Only refresh loss histories & baselines.")
+    parser.add_argument("--histories-only", action="store_true", help="Only refresh data/e1_loss_histories.csv.gz.")
     args = parser.parse_args()
     if not args.histories_only:
         fetch_clean_e1_runs(Path("data/e1_runs.json"))
     if not args.runs_only:
-        fetch_clean_e1_histories(Path("data/e1_loss_histories.csv.gz"), Path("data/e1_baselines.json"))
+        fetch_clean_e1_histories(Path("data/e1_loss_histories.csv.gz"))

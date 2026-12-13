@@ -6,9 +6,8 @@ Runs actual PyTorch forward passes on the exported fp32 EMA checkpoints in check
   - Q1 (247 finite-M checkpoints): recomputes new_delta_ridge, seen_d_rel, seen_delta_ridge,
     and seen_delta_dmmse at 500K & 1M steps on the exact deterministic held-out eval splits
     from src/icl_opt/train.py -> writes <out-data-dir>/e1_runs.json & thresholds.json.
-  - Q2 (330 M=inf + 10 SGD M=4096 checkpoints): recomputes all OOD distribution-shift probes
-    on the exact deterministic OOD suite from src/icl_opt/eval_ood.py -> writes
-    <out-data-dir>/ood_results.json & ood_sgd_finite_results.json.
+  - Q2 (330 M=inf checkpoints): recomputes all OOD distribution-shift probes on the exact
+    deterministic OOD suite from src/icl_opt/eval_ood.py -> writes <out-data-dir>/ood_results.json.
 
 Auto-detects CUDA GPU (full 577-ckpt eval in ~1 min) or uses multi-core CPU parallelism.
 """
@@ -304,27 +303,28 @@ def _run_q2(
     workers: int,
     n_eval: int,
     final_only: bool,
-) -> tuple[list[dict], list[dict]]:
+    step_stride: int = 1,
+) -> list[dict]:
     inf_runs = [r for r in manifest_runs if r.get("num_tasks") is None]
-    sgd_4096_runs = [r for r in manifest_runs if r.get("optimizer") == "sgd" and r.get("num_tasks") == 4096]
 
     q2_tasks: list[tuple[str, int | None, str]] = []
     for r in inf_runs:
         files = sorted(r["files"])
         if final_only and files:
             files = [files[-1]]
+        elif step_stride > 1 and len(files) > 2:
+            # Skip step_0000000.pt (unused in Row 2) and keep every stride-th step + final 500K
+            nonzero = [f for f in files if not f.endswith("0000000.pt")]
+            picked = nonzero[::step_stride]
+            if nonzero and nonzero[-1] not in picked:
+                picked.append(nonzero[-1])
+            files = picked
         for f in files:
             q2_tasks.append((str(ckpt_dir / r["run_id"] / f), None, device_str))
-    for r in sgd_4096_runs:
-        files = sorted(r["files"])
-        if final_only and files:
-            files = [files[-1]]
-        for f in files:
-            q2_tasks.append((str(ckpt_dir / r["run_id"] / f), 4096, device_str))
 
-    mode_lbl = "final-only" if final_only else "all trajectory"
+    mode_lbl = "final-only" if final_only else (f"stride={step_stride} trajectory" if step_stride > 1 else "all trajectory")
     print(
-        f"\n=== [Q2] Evaluating {len(q2_tasks)} OOD checkpoints ({mode_lbl}, n_eval={n_eval}, "
+        f"\n=== [Q2] Evaluating {len(q2_tasks)} M=inf OOD checkpoints ({mode_lbl}, n_eval={n_eval}, "
         f"device={device_str}, workers={workers}) ===",
         flush=True,
     )
@@ -350,18 +350,10 @@ def _run_q2(
                 if done % 20 == 0 or done == len(q2_tasks):
                     print(f"  [Q2] {done}/{len(q2_tasks)} checkpoints done ({time.perf_counter() - t0:.1f}s)", flush=True)
 
-    inf_out = [r for r in all_recs if r.get("num_tasks") is None]
-    fin_out = [r for r in all_recs if r.get("num_tasks") is not None]
-    inf_out.sort(key=lambda r: (r["optimizer"], int(r["seed"]), int(r["step"])))
-    fin_out.sort(key=lambda r: (int(r["seed"]), int(r["step"])))
-
-    (out_data_dir / "ood_results.json").write_text(json.dumps(inf_out, indent=2) + "\n", encoding="utf-8")
-    (out_data_dir / "ood_sgd_finite_results.json").write_text(json.dumps(fin_out, indent=2) + "\n", encoding="utf-8")
-    print(
-        f"[Q2] Done in {time.perf_counter() - t0:.1f}s -> {len(inf_out)} M=inf + {len(fin_out)} SGD M=4096 records",
-        flush=True,
-    )
-    return inf_out, fin_out
+    all_recs.sort(key=lambda r: (r["optimizer"], int(r["seed"]), int(r["step"])))
+    (out_data_dir / "ood_results.json").write_text(json.dumps(all_recs, indent=2) + "\n", encoding="utf-8")
+    print(f"[Q2] Done in {time.perf_counter() - t0:.1f}s -> {len(all_recs)} M=inf OOD records", flush=True)
+    return all_recs
 
 
 def _print_parity_report(out_data_dir: Path, ref_data_dir: Path, q1_n_eval: int, ood_n_eval: int) -> None:
@@ -431,12 +423,18 @@ def main() -> None:
     parser.add_argument(
         "--q2-final-only",
         action="store_true",
-        help="Evaluate only final Q2 checkpoints (20 ckpts instead of 340; fast CPU mode).",
+        help="Evaluate only final 500K Q2 checkpoints (15 ckpts instead of 330; omits Row 2 training trajectories).",
+    )
+    parser.add_argument(
+        "--q2-step-stride",
+        type=int,
+        default=1,
+        help="Subsample M=inf trajectory checkpoints by this stride while always keeping the final 500K ckpt (default: 1).",
     )
     parser.add_argument(
         "--quick-cpu",
         action="store_true",
-        help="Fast ~1.5-min CPU verification preset: seed 0 full M-grid (75 Q1 ckpts) + 4 final Q2 ckpts @ n_eval=512.",
+        help="Fast ~2.5-min CPU preset: seed 0 full M-grid (75 Q1 ckpts) + 11-step Q2 trajectories @ n_eval=512.",
     )
     args = parser.parse_args()
 
@@ -447,7 +445,8 @@ def main() -> None:
             args.q1_n_eval = 512
         if args.ood_n_eval == 2048:
             args.ood_n_eval = 512
-        args.q2_final_only = True
+        if not args.q2_final_only and args.q2_step_stride == 1:
+            args.q2_step_stride = 2
 
     ckpt_dir = Path(args.checkpoints_dir)
     out_data_dir = Path(args.out_data_dir)
@@ -472,12 +471,11 @@ def main() -> None:
     copy_files = [
         "sgd_histories_seed0.csv",
         "e1_loss_histories.csv.gz",
-        "e1_baselines.json",
         "stage3_plan.json",
         "tuned_lrs.json",
     ]
     if args.q1_only:
-        copy_files += ["ood_results.json", "ood_sgd_finite_results.json"]
+        copy_files += ["ood_results.json"]
     if args.q2_only:
         copy_files += ["e1_runs.json", "thresholds.json"]
     for fname in copy_files:
@@ -508,6 +506,7 @@ def main() -> None:
             workers=args.workers,
             n_eval=args.ood_n_eval,
             final_only=args.q2_final_only,
+            step_stride=args.q2_step_stride,
         )
 
     if ref_data_dir.exists() and out_data_dir.resolve() != ref_data_dir.resolve():

@@ -26,5 +26,7 @@ wandb/
 .vscode/
 .idea/
 
+# Local paper drafts & environment secrets
+cs182_project*.pdf
 .env
 .env.*

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Figures 2 & 3 (+ Table 2): Q1 task-diversity transitions (M_{1/2} and M*) across 5 seeds.
+"""Figures 2 & 3 (+ Table 1): Q1 task-diversity transitions (M_{1/2} and M*) across 5 seeds.
+
+Matches Figures 2 & 3 and Table 1 of the paper.
 
 Reads:  data/e1_runs.json, data/stage3_plan.json  (no W&B key required)
-Writes: figures/fig2_q1_transitions.{png,pdf}        (2-panel: d_rel@500K, 1M-500K)
+Writes: figures/fig2_q1_transitions.{png,pdf}        (2-panel: d_rel@500K, 500K->1M Delta_ridge)
         figures/fig3_q1_thresholds_summary.{png,pdf} (2-panel: 5-seed median & min-max ranges)
-        figures/table2_thresholds.md                 (Markdown Table 2 matching the paper)
+        figures/table1_thresholds.md                 (Markdown Table 1 matching the paper)
 """
 
 from __future__ import annotations
@@ -23,22 +25,20 @@ import matplotlib.ticker as mticker
 import numpy as np
 
 from icl_opt.metrics import estimate_m_half, estimate_m_star, is_far_from_both
-from icl_opt.plotting import OPT_COLORS, OPT_LABELS, OPT_MARKERS, _setup_style
+from icl_opt.plotting import OPT_COLORS, OPT_LABELS, _setup_style
 
 OPT_ORDER = ["sgd", "adam", "muon"]
 
 
-def _fmt_symlog(val: float, _pos: int) -> str:
+def _fmt_symlog_paper(val: float, _pos: int) -> str:
     if abs(val) < 1e-12:
         return "0"
-    sign = "+" if val > 0 else "−"
+    neg = "−" if val < 0 else ""
     av = abs(val)
-    if av >= 0.099:
-        return f"{sign}{av:g}"
     exp = int(round(math.log10(av)))
     if abs(av - 10**exp) / (10**exp) < 1e-2:
-        return rf"${sign}10^{{{exp}}}$"
-    return f"{sign}{av:g}"
+        return rf"${neg}10^{{{exp}}}$"
+    return f"{neg}{av:g}"
 
 
 def _build_per_seed_tables(runs: list[dict]) -> dict:
@@ -70,7 +70,7 @@ def _build_per_seed_tables(runs: list[dict]) -> dict:
 
 
 def _compute_all_seed_thresholds(tables: dict, stage3_plan: dict) -> dict:
-    """Compute per-seed M_{1/2} (500K raw & filtered) and M* (500K->1M)."""
+    """Compute per-seed M_{1/2} (500K unfiltered & filtered) and M* (500K->1M)."""
     out: dict[str, dict] = {}
     for opt in OPT_ORDER:
         mh_500, mh_500_filt = [], []
@@ -94,7 +94,6 @@ def _compute_all_seed_thresholds(tables: dict, stage3_plan: dict) -> dict:
 
             if tables["diff_1m_500"].get(k):
                 ms = sorted(tables["diff_1m_500"][k])
-                # Pass (0, diff) since estimate_m_star computes high - low
                 res = estimate_m_star(ms, [0.0] * len(ms), [tables["diff_1m_500"][k][m] for m in ms])
                 if res.get("log2_m_star") is not None:
                     ms_1m.append(float(res["log2_m_star"]))
@@ -111,9 +110,9 @@ def _compute_all_seed_thresholds(tables: dict, stage3_plan: dict) -> dict:
 
 
 def _plot_fig2_transitions(tables: dict, stats: dict, out_dir: Path) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.6))
+    fig, axes = plt.subplots(1, 2, figsize=(10.8, 3.85))
 
-    # --- Panel (a): d_rel at 500K ---
+    # --- Panel (a): d_rel at 500K steps ---
     ax = axes[0]
     for opt in OPT_ORDER:
         color = OPT_COLORS[opt]
@@ -122,6 +121,8 @@ def _plot_fig2_transitions(tables: dict, stats: dict, out_dir: Path) -> None:
             if o == opt:
                 for m, v in mp.items():
                     by_m[m].append(v)
+        if not by_m:
+            continue
         ms = sorted(by_m)
         xs = [math.log2(m) for m in ms]
         meds = [float(np.median(by_m[m])) for m in ms]
@@ -133,28 +134,27 @@ def _plot_fig2_transitions(tables: dict, stats: dict, out_dir: Path) -> None:
             xs,
             meds,
             color=color,
-            marker=OPT_MARKERS[opt],
-            markersize=4.8,
-            linewidth=2.1,
-            markeredgecolor="white",
-            markeredgewidth=0.4,
+            marker="o",
+            markersize=3.2,
+            linewidth=1.55,
             label=OPT_LABELS[opt],
             zorder=4,
         )
         if stats[opt]["mh_500"]:
             med_mh = float(np.median(stats[opt]["mh_500"]))
-            ax.plot([med_mh, med_mh], [-0.03, 0.5], color=color, ls=":", lw=1.3, alpha=0.75)
-            ax.scatter([med_mh], [-0.03], color=color, marker="^", s=44, clip_on=False, zorder=5)
+            ax.axvline(med_mh, ymin=0.0, ymax=0.065, color=color, linewidth=1.8, zorder=5)
 
-    ax.axhline(0.5, color="#555555", ls="--", lw=1.05, alpha=0.85)
-    ax.set_xlim(1.6, 15.4)
-    ax.set_ylim(-0.04, 1.05)
+    ax.axhline(0.5, color="#888888", ls="--", lw=0.95, alpha=0.85, zorder=1)
+    ax.set_xlim(1.35, 15.65)
+    ax.set_ylim(-0.03, 1.05)
     ax.set_xticks([2, 4, 6, 8, 10, 12, 14])
-    ax.set_xlabel(r"Task pool size $\log_2 M$")
-    ax.set_ylabel(r"Seen-task $d_{\mathrm{rel}}$ at 500K steps")
-    ax.set_title(r"(a) $d_{\mathrm{rel}}$ at 500K steps ($M_{1/2}$)")
+    ax.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    ax.set_xlabel(r"$\log_2 M$")
+    ax.set_ylabel(r"seen-task $d_{\mathrm{rel}}$ at 500K")
+    ax.set_title(r"(a) $d_{\mathrm{rel}}$ at 500K steps")
+    ax.legend(loc="upper right", frameon=False, fontsize=8.5)
 
-    # --- Panel (b): 1M - 500K (M*) ---
+    # --- Panel (b): change in new-task Delta_ridge, 500K to 1M ---
     ax = axes[1]
     tbl = tables["diff_1m_500"]
     all_v: list[float] = []
@@ -174,48 +174,41 @@ def _plot_fig2_transitions(tables: dict, stats: dict, out_dir: Path) -> None:
         highs = [float(np.max(by_m[m])) for m in ms]
         all_v.extend(lows + highs)
         if any(len(by_m[m]) > 1 for m in ms):
-            ax.fill_between(xs, lows, highs, color=color, alpha=0.15, zorder=2)
+            ax.fill_between(xs, lows, highs, color=color, alpha=0.16, zorder=2)
         ax.plot(
             xs,
             meds,
             color=color,
-            marker=OPT_MARKERS[opt],
-            markersize=4.8,
-            linewidth=2.1,
-            markeredgecolor="white",
-            markeredgewidth=0.4,
+            marker="o",
+            markersize=3.2,
+            linewidth=1.55,
             label=OPT_LABELS[opt],
             zorder=4,
         )
 
-    y_bound = max(0.03, min(0.18, max((abs(v) for v in all_v), default=0.05) * 1.5))
-    ax.set_yscale("symlog", linthresh=1e-3, linscale=0.65)
-    ax.set_ylim(-y_bound, y_bound)
-    ax.axhspan(0, y_bound, color="#d95f02", alpha=0.035, zorder=0)
-    ax.axhspan(-y_bound, 0, color="#1b9e77", alpha=0.035, zorder=0)
-    ax.axhline(0.0, color="#444444", ls="--", lw=1.1, alpha=0.9, zorder=1)
+    ax.axhline(0.0, color="#888888", ls="--", lw=0.95, alpha=0.85, zorder=1)
+    ax.set_yscale("symlog", linthresh=1e-3, linscale=0.85)
+    lo_y = min(-0.012, min(all_v, default=-0.01) * 1.25)
+    hi_y = max(0.04, max(all_v, default=0.03) * 1.45)
+    ax.set_ylim(lo_y, hi_y)
 
     for opt in OPT_ORDER:
         vals = list(stats[opt]["ms_1m"]) + list(stats[opt]["ms_1m_censored"])
         if vals:
             med_v = float(np.median(vals))
-            color = OPT_COLORS[opt]
-            ax.plot([med_v, med_v], [-y_bound, 0.0], color=color, ls=":", lw=1.3, alpha=0.75)
-            ax.scatter([med_v], [-y_bound], color=color, marker="^", s=44, clip_on=False, zorder=5)
+            ax.axvline(med_v, ymin=0.0, ymax=0.065, color=OPT_COLORS[opt], linewidth=1.8, zorder=5)
 
-    yticks = [t for t in [-0.1, -0.01, -0.001, 0.0, 0.001, 0.01, 0.1] if abs(t) <= y_bound * 1.01]
+    yticks = [t for t in [-0.1, -0.01, -0.001, 0.0, 0.001, 0.01, 0.1] if lo_y * 1.02 <= t <= hi_y * 1.02]
     ax.set_yticks(yticks)
-    ax.yaxis.set_major_formatter(mticker.FuncFormatter(_fmt_symlog))
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(_fmt_symlog_paper))
     ax.minorticks_off()
-    ax.set_xlim(8.75, 15.35)
+    ax.set_xlim(8.7, 15.3)
     ax.set_xticks([9, 10, 11, 12, 13, 14, 15])
-    ax.set_xlabel(r"Task pool size $\log_2 M$")
+    ax.set_xlabel(r"$\log_2 M$")
     ax.set_ylabel(r"$\Delta_{\mathrm{ridge}}^{\mathrm{new}}(1\mathrm{M}) - \Delta_{\mathrm{ridge}}^{\mathrm{new}}(500\mathrm{K})$")
-    ax.set_title(r"(b) $\Delta_{\mathrm{ridge}}^{\mathrm{new}}$: 1M $-$ 500K ($M^*$)")
+    ax.set_title(r"(b) change in new-task $\Delta_{\mathrm{ridge}}$, 500K to 1M")
 
-    handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.04), ncol=len(handles), frameon=False, fontsize=9.8)
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    fig.tight_layout(w_pad=2.2)
     for ext in ("png", "pdf"):
         fig.savefig(out_dir / f"fig2_q1_transitions.{ext}", dpi=220, bbox_inches="tight")
     plt.close(fig)
@@ -223,16 +216,16 @@ def _plot_fig2_transitions(tables: dict, stats: dict, out_dir: Path) -> None:
 
 
 def _plot_fig3_summary(stats: dict, out_dir: Path) -> None:
-    fig, axes = plt.subplots(1, 2, figsize=(9.4, 4.3))
+    fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.75))
     x_pos = np.arange(len(OPT_ORDER))
-    rng = np.random.default_rng(7)
+    rng = np.random.default_rng(11)
 
     panels = [
-        (axes[0], "mh_500", None, r"(a) $M_{1/2}$ at 500K steps", r"Threshold $\log_2 M$"),
-        (axes[1], "ms_1m", "ms_1m_censored", r"(b) $M^*$: 500K vs. 1M steps", ""),
+        (axes[0], "mh_500", None, r"(a) $\log_2 M_{1/2}$ at 500K"),
+        (axes[1], "ms_1m", "ms_1m_censored", r"(b) $\log_2 M^*$, 500K vs. 1M"),
     ]
 
-    for ax, key, key_cens, title, ylabel in panels:
+    for ax, key, key_cens, title in panels:
         all_y: list[float] = []
         for i, opt in enumerate(OPT_ORDER):
             color = OPT_COLORS[opt]
@@ -245,47 +238,59 @@ def _plot_fig3_summary(stats: dict, out_dir: Path) -> None:
             lo, hi = min(combined), max(combined)
             all_y.extend(combined)
 
-            # Vertical min-max seed range bar + bold median marker + individual seed dots
-            ax.vlines(i, lo, hi, color=color, linewidth=2.4, alpha=0.85, zorder=3)
-            ax.hlines([lo, hi], i - 0.12, i + 0.12, color=color, linewidth=1.8, alpha=0.85, zorder=3)
-            ax.scatter([i], [med], color=color, marker="o", s=72, edgecolors="white", linewidths=0.9, zorder=5)
+            # Vertical min-max seed range bar with small horizontal endcaps at x = i
+            if hi > lo:
+                ax.vlines(i, lo, hi, color=color, linewidth=1.7, alpha=0.85, zorder=3)
+                ax.hlines([lo, hi], i - 0.055, i + 0.055, color=color, linewidth=1.5, alpha=0.85, zorder=3)
 
+            # Solid median circle on the bar
+            ax.scatter([i], [med], color=color, marker="o", s=54, zorder=5)
+
+            # Small individual seed dots offset cleanly to the right of the bar
             if vals:
-                jit = rng.uniform(-0.14, 0.14, size=len(vals))
-                ax.scatter(i + jit, vals, color=color, marker=OPT_MARKERS[opt], s=26, alpha=0.45, zorder=4)
-            if cens:
-                ax.scatter([i] * len(cens), cens, facecolors="white", edgecolors=color, marker="^", s=64, linewidths=1.6, zorder=6)
+                xs_dots = i + 0.14 + rng.uniform(-0.045, 0.095, size=len(vals))
+                ax.scatter(xs_dots, vals, color=color, marker="o", s=14, alpha=0.65, zorder=4)
 
-            suf = f" (+{len(cens)} > {int(round(cens[0]))})" if cens else ""
+            # Upward arrow for right-censored seed(s) above grid max (matches PDF Fig 3b)
+            if cens:
+                c_y = max(cens)
+                all_y.append(c_y + 0.55)
+                ax.annotate(
+                    "",
+                    xy=(i + 0.19, c_y + 0.48),
+                    xytext=(i + 0.19, c_y),
+                    arrowprops={"arrowstyle": "->", "color": color, "lw": 1.6},
+                    zorder=6,
+                )
+
+            # Numeric median label placed cleanly to the left of the median circle
             ax.annotate(
-                f"{med:.2f}\n[{min(vals):.2f}, {max(vals):.2f}]{suf}",
-                xy=(i, hi),
-                xytext=(0, 8),
+                f"{med:.2f}",
+                xy=(i, med),
+                xytext=(-10, 0),
                 textcoords="offset points",
-                ha="center",
-                va="bottom",
-                fontsize=7.8,
-                fontweight="bold",
+                ha="right",
+                va="center",
+                fontsize=8.2,
                 color=color,
             )
 
         if all_y:
-            span = max(0.5, max(all_y) - min(all_y))
-            ax.set_ylim(min(all_y) - span * 0.22, max(all_y) + span * 0.42)
+            span = max(0.3, max(all_y) - min(all_y))
+            ax.set_ylim(min(all_y) - span * 0.10, max(all_y) + span * 0.12)
         ax.set_xlim(-0.55, len(OPT_ORDER) - 0.45)
         ax.set_xticks(x_pos, [OPT_LABELS[o] for o in OPT_ORDER])
-        if ylabel:
-            ax.set_ylabel(ylabel)
+        ax.set_ylabel(r"$\log_2 M$")
         ax.set_title(title)
 
-    fig.tight_layout()
+    fig.tight_layout(w_pad=2.4)
     for ext in ("png", "pdf"):
         fig.savefig(out_dir / f"fig3_q1_thresholds_summary.{ext}", dpi=220, bbox_inches="tight")
     plt.close(fig)
     print(f"[fig3] Saved -> {out_dir / 'fig3_q1_thresholds_summary.png'}")
 
 
-def _write_table2(stats: dict, out_path: Path) -> None:
+def _write_table1(stats: dict, out_path: Path) -> None:
     def _cell(vals: list[float], cens: list[float] | None = None) -> str:
         comb = vals + (cens or [])
         if not comb:
@@ -296,9 +301,9 @@ def _write_table2(stats: dict, out_path: Path) -> None:
         return f"{med:.2f} [{lo:.2f}, {hi_str}]"
 
     lines = [
-        "# Table 2: Task-Diversity Thresholds ($\\log_2 M$: median [min, max] over 5 seeds)",
+        "# Table 1: Task-Diversity Thresholds ($\\log_2 M$: median [min, max] over 5 seeds)",
         "",
-        "| Optimizer | $M_{1/2}$ (500K) | $M_{1/2}$ (500K, filtered) | $M^*$ (500K vs 1M) |",
+        "| Optimizer | $M_{1/2}$ (500K, unfiltered) | $M_{1/2}$ (500K, filtered) | $M^*$ (500K vs. 1M) |",
         "|---|---:|---:|---:|",
     ]
     for opt in OPT_ORDER:
@@ -308,11 +313,11 @@ def _write_table2(stats: dict, out_path: Path) -> None:
             f"{_cell(s['mh_500_filt'])} | {_cell(s['ms_1m'], s['ms_1m_censored'])} |"
         )
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"[table2] Saved -> {out_path}")
+    print(f"[table1] Saved -> {out_path}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Plot Figures 2 & 3 and write Table 2 from local data/.")
+    parser = argparse.ArgumentParser(description="Plot Figures 2 & 3 and write Table 1 from local data/.")
     parser.add_argument("--data-dir", type=str, default="data")
     parser.add_argument("--out-dir", type=str, default="figures")
     args = parser.parse_args()
@@ -329,7 +334,7 @@ def main() -> None:
     stats = _compute_all_seed_thresholds(tables, stage3_plan)
     _plot_fig2_transitions(tables, stats, out_dir)
     _plot_fig3_summary(stats, out_dir)
-    _write_table2(stats, out_dir / "table2_thresholds.md")
+    _write_table1(stats, out_dir / "table1_thresholds.md")
 
 
 if __name__ == "__main__":
