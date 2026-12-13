@@ -4,7 +4,7 @@ Code and compact evaluation data for our Berkeley CS 182/282 final project compa
 
 ---
 
-## Quickstart: Reproduce Every Figure Offline (~15 seconds, no W&B key)
+## Quickstart: Reproduce Every Figure Offline (~1 min, no W&B key)
 
 All compact final-LR evaluation tables are committed in `data/`. No saved PNG/PDF plots are tracked in git—regenerate all figures and tables cleanly into `figures/` with:
 
@@ -12,6 +12,20 @@ All compact final-LR evaluation tables are committed in `data/`. No saved PNG/PD
 uv sync
 ./reproduce_plots.sh
 ```
+
+### Reproduce Directly From Saved Model Checkpoints (No Retraining, No W&B Key)
+
+To recompute **all Q1 thresholds (Figures 2 & 3, Table 2)** and **all Q2 OOD probes (Figures 4 & 4b, summary report)** directly via PyTorch forward passes on our **577 saved fp32 EMA checkpoints** (247 finite-$M$ Q1 checkpoints + 330 $M=\infty$ Q2 trajectory checkpoints, ~430 MB `tar.gz` hosted on GitHub Releases):
+
+```bash
+uv sync
+./reproduce_from_checkpoints.sh              # Full 577-ckpt eval (~1–2 min on GPU, ~75 min on CPU)
+./reproduce_from_checkpoints.sh --quick-cpu  # Fast CPU verification (~1.5 min: seed 0 full M-grid + final Q2 @ n_eval=512)
+```
+
+- **Auto-download:** automatically downloads and verifies `checkpoints_v1.tar.gz` from the `checkpoints-v1` GitHub Release (override via `CHECKPOINTS_URL=...` if hosting on a mirror or using a local copy).
+- **Speed modes:** `--quick-cpu` runs seed 0's full 16-point $M$ grid (75 Q1 checkpoints) + 4 final Q2 checkpoints at `n_eval=512` in **~1.5 min on CPU**; `--q2-final-only` runs all 5 seeds at exact `n_eval=2048` (247 Q1 + 20 final Q2 checkpoints) in **~12 min on CPU**; default evaluates all **577 checkpoints** at exact `n_eval=2048` in **~1–2 min on a single GPU**.
+- **Parity check:** automatically prints `max |diff|` comparing checkpoint-recomputed metrics against committed `data/` tables. *(Note: Figure 1's 10K-step SGD escape curves and the 5×3 training-loss curves use the logged step histories in `data/`, since finite-$M$ checkpoints were saved at 500K and 1M steps.)*
 
 This runs completely offline (`WANDB_MODE=disabled`) and writes:
 - `figures/fig1_sgd_escape.{png,pdf}` + `escape_steps.csv` — **Figure 1:** SGD seen-task loss plateaus & $t_{\text{escape}} \propto M^{0.45}$ scaling.
@@ -26,7 +40,8 @@ This runs completely offline (`WANDB_MODE=disabled`) and writes:
 
 ```text
 .
-├── reproduce_plots.sh              # One-command offline reproduction of all figures & tables
+├── reproduce_plots.sh              # One-command offline plotting from committed data/ (~1 min)
+├── reproduce_from_checkpoints.sh   # Download 577 fp32 EMA checkpoints, run PyTorch eval, & re-plot
 ├── data/                           # Compact final-LR evaluation outputs (SGD 1e-2, Adam 1e-3, Muon 1e-4/3e-4)
 │   ├── sgd_histories_seed0.csv     #   Seed-0 SGD seen-task loss trajectories (Fig 1)
 │   ├── e1_runs.json                #   All 5-seed E1 metrics at 500K and 1M steps (Figs 2 & 3, Table 2)
@@ -38,16 +53,19 @@ This runs completely offline (`WANDB_MODE=disabled`) and writes:
 │   ├── ood_results.json            #   All 5-seed M=inf OOD probe evaluations across 22 checkpoints (Fig 4)
 │   └── ood_sgd_finite_results.json #   5-seed best finite-M SGD (M=4096, 500K & 1M) OOD probe evaluations (Fig 4)
 ├── scripts/
+│   ├── eval/                       # Offline checkpoint evaluation (recomputes Q1 & Q2 from .pt weights)
+│   │   └── evaluate_from_checkpoints.py
 │   ├── plotting/                   # Self-contained offline plotting scripts (called by reproduce_plots.sh)
 │   │   ├── plot_fig1_sgd_escape.py
 │   │   ├── plot_fig2_3_thresholds.py
 │   │   ├── plot_fig4_ood.py
 │   │   └── plot_loss_curves.py
-│   └── training/                   # Multi-GPU cloud launchers, Muon stability sweep, optional W&B fetcher
+│   └── training/                   # Multi-GPU launchers, Muon stability sweep, W&B export helpers
 │       ├── lambda_setup.sh
 │       ├── run_lambda.sh
 │       ├── muon_lr_sweep.py
-│       └── fetch_from_wandb.py
+│       ├── fetch_from_wandb.py
+│       └── export_checkpoints.py
 ├── src/icl_opt/                    # Core PyTorch package
 │   ├── config.py                   #   Task, model, optimizer, and pipeline dataclasses
 │   ├── data.py                     #   Nested task pools, interleaved prompts, and OOD shifts

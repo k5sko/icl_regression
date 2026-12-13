@@ -9,7 +9,12 @@ build/
 
 # Experiment outputs, checkpoints, regenerated figures, and local W&B cache
 experiments/
+checkpoints/
+checkpoints_*.tar.gz
+checkpoints_*.tar.gz.part
+data_from_checkpoints/
 figures/
+figures_from_checkpoints/
 runs/
 results_*/
 wandb/
